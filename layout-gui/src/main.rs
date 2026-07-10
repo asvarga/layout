@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use layout_core::{Budget, Layout, NodeId, Vec2};
+use layout_core::{Budget, Graph, Layout, NodeId, Vec2};
 use serde::{Deserialize, Serialize};
 
 use camera::Camera;
@@ -50,14 +50,23 @@ struct App {
     last_stats: layout_core::StepStats,
 }
 
-/// The slice of app state persisted across runs (camera + knobs; the demo
-/// graph itself is regenerated from the seed).
-#[derive(Clone, Copy, Serialize, Deserialize)]
+/// The slice of app state persisted across runs: the view knobs plus the
+/// laid-out graph itself, so node positions and locks survive a restart
+/// instead of being regenerated and re-annealed from the seed.
+#[derive(Clone, Serialize, Deserialize)]
 struct Persisted {
     camera: Camera,
     budget_ms: f32,
     demo_size: usize,
     seed: u64,
+    /// The graph as it was left — positions, locks, labels, waypoints. Empty
+    /// (via `serde(default)`) for saves written before this field existed, in
+    /// which case we fall back to regenerating the demo.
+    #[serde(default)]
+    graph: Graph,
+    /// Node → cluster coloring, kept in step with `graph`.
+    #[serde(default)]
+    clusters: Vec<(NodeId, usize)>,
 }
 
 impl Default for App {
@@ -100,6 +109,8 @@ impl App {
             budget_ms: self.budget_ms,
             demo_size: self.demo_size,
             seed: self.seed,
+            graph: self.layout.graph.clone(),
+            clusters: self.clusters.iter().map(|(&id, &c)| (id, c)).collect(),
         }
     }
 
@@ -109,6 +120,15 @@ impl App {
         self.demo_size = saved.demo_size;
         self.seed = saved.seed;
         self.fit_view = false; // Keep the saved camera.
+        if saved.graph.node_count() > 0 {
+            // Resume the saved layout as-is: adopt the graph, restore its
+            // coloring, and start settled so the engine doesn't re-anneal and
+            // scatter the restored positions. Any interaction wakes it up.
+            self.layout.graph = saved.graph;
+            self.clusters = saved.clusters.into_iter().collect();
+            self.layout.cool();
+            self.rebuild = false;
+        }
     }
 
     /// Throw away the graph and generate a fresh demo at the current size.
@@ -322,5 +342,76 @@ impl FrameClock {
 
     fn fps(&self) -> f32 {
         self.times.len() as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{App, Camera, Persisted};
+    use layout_core::{Node, Vec2};
+
+    /// The persisted graph survives a round-trip through RON (eframe's storage
+    /// format): positions, locks, and cluster coloring all come back, and the
+    /// restored layout resumes settled rather than re-annealing.
+    #[test]
+    fn persisted_graph_round_trips_through_ron() {
+        let mut app = App::default();
+        // A tiny hand-built graph, so the test needs no font metrics.
+        let a = app.layout.graph.add_node(Node::new(Vec2::new(3.0, -4.0)));
+        let b = app.layout.graph.add_node(Node::new(Vec2::new(5.0, 6.0)));
+        app.layout.graph.node_mut(b).unwrap().locked = true;
+        app.layout.graph.add_edge(a, b);
+        app.clusters.insert(a, 0);
+        app.clusters.insert(b, 2);
+
+        let ron = ron::to_string(&app.persisted()).expect("serialize");
+        let restored: Persisted = ron::from_str(&ron).expect("deserialize");
+
+        let mut fresh = App::default();
+        fresh.restore(restored);
+
+        assert_eq!(fresh.layout.graph.node_count(), 2);
+        assert_eq!(fresh.layout.graph.edge_count(), 1);
+        assert_eq!(
+            fresh.layout.graph.node(a).unwrap().pos,
+            Vec2::new(3.0, -4.0)
+        );
+        assert!(fresh.layout.graph.node(b).unwrap().locked);
+        assert_eq!(fresh.clusters.get(&a), Some(&0));
+        assert_eq!(fresh.clusters.get(&b), Some(&2));
+        // Restored positions are kept: the engine resumes asleep, not hot.
+        assert!(fresh.layout.is_settled());
+        // We adopted the graph instead of queuing a demo rebuild over it.
+        assert!(!fresh.rebuild);
+    }
+
+    /// A save written before graphs were persisted (no `graph`/`clusters`
+    /// fields) still loads, thanks to `serde(default)`, and falls back to
+    /// regenerating the demo.
+    #[test]
+    fn legacy_save_without_graph_falls_back_to_demo() {
+        #[derive(serde::Serialize)]
+        struct Legacy {
+            camera: Camera,
+            budget_ms: f32,
+            demo_size: usize,
+            seed: u64,
+        }
+        let legacy = ron::to_string(&Legacy {
+            camera: Camera::default(),
+            budget_ms: 8.0,
+            demo_size: 200,
+            seed: 7,
+        })
+        .unwrap();
+
+        let restored: Persisted = ron::from_str(&legacy).expect("legacy save still loads");
+        let mut app = App::default();
+        app.restore(restored);
+
+        assert_eq!(app.seed, 7);
+        assert_eq!(app.demo_size, 200);
+        // No saved graph => keep the default demo rebuild.
+        assert!(app.rebuild);
     }
 }

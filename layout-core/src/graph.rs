@@ -21,6 +21,7 @@ use crate::math::Vec2;
 /// Stable handle to a node. Survives removals of other nodes; using it after
 /// its own node is removed simply returns `None` from the accessors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NodeId {
     index: u32,
     generation: u32,
@@ -28,6 +29,7 @@ pub struct NodeId {
 
 /// Stable handle to an edge (same guarantees as [`NodeId`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EdgeId {
     index: u32,
     generation: u32,
@@ -45,6 +47,7 @@ impl NodeId {
 /// label's world position is `owner_anchor + offset`. `size` must be set by
 /// the frontend after measuring the rendered text.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Label {
     pub text: String,
     /// Rectangle size in world units (frontend-measured).
@@ -68,6 +71,7 @@ impl Label {
 
 /// A node: a disc of `radius` centered at `pos`.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Node {
     pub pos: Vec2,
     pub vel: Vec2,
@@ -119,6 +123,7 @@ impl Node {
 
 /// An edge between two nodes, drawn as a curve through its waypoint.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Edge {
     pub a: NodeId,
     pub b: NodeId,
@@ -142,13 +147,16 @@ impl Edge {
     }
 }
 
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct Slot<T> {
     generation: u32,
     value: Option<T>,
 }
 
 /// The graph: generational arenas of nodes and edges plus adjacency.
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Graph {
     nodes: Vec<Slot<Node>>,
     node_free: Vec<u32>,
@@ -498,5 +506,69 @@ mod tests {
         g.add_edge(a, c);
         assert!((g.node(a).unwrap().mass() - 3.0).abs() < f32::EPSILON);
         assert!((g.node(b).unwrap().mass() - 2.0).abs() < f32::EPSILON);
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod serde_tests {
+    use super::{Graph, Label, Node};
+    use crate::math::Vec2;
+
+    /// A full round-trip preserves the graph *and* the generational arena, so
+    /// handles held before the save still resolve — and stale ones still don't.
+    #[test]
+    fn round_trip_preserves_graph_and_handles() {
+        let mut g = Graph::new();
+        let a = g.add_node(
+            Node::new(Vec2::new(1.0, 2.0))
+                .with_radius(10.0)
+                .with_label(Label::new("a", Vec2::new(20.0, 8.0))),
+        );
+        let b = g.add_node(Node::new(Vec2::new(3.0, 4.0)));
+        g.node_mut(b).unwrap().locked = true;
+        // Parallel edges so the multi-index/lane bookkeeping is exercised.
+        let e1 = g.add_edge(a, b).unwrap();
+        let _e2 = g.add_edge(b, a).unwrap();
+        // Free a slot (bumps a generation) so the arena isn't trivially dense.
+        let ghost = g.add_node(Node::new(Vec2::ZERO));
+        g.remove_node(ghost);
+
+        let json = serde_json::to_string(&g).expect("serialize");
+        let g2: Graph = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(g2.node_count(), g.node_count());
+        assert_eq!(g2.edge_count(), g.edge_count());
+
+        // Handles created before the round-trip still resolve to their data.
+        let na = g2.node(a).expect("live node id survives round-trip");
+        assert_eq!(na.pos, Vec2::new(1.0, 2.0));
+        assert!((na.radius - 10.0).abs() < f32::EPSILON);
+        assert_eq!(na.label.as_ref().unwrap().text, "a");
+        assert!(g2.node(b).unwrap().locked, "lock flag persisted");
+        assert_eq!(na.degree(), g.node(a).unwrap().degree());
+        assert!(
+            (g2.edge(e1).unwrap().parallel_lane() - g.edge(e1).unwrap().parallel_lane()).abs()
+                < f32::EPSILON,
+            "parallel-edge lanes preserved"
+        );
+
+        // A stale handle (its slot was freed and reused) must still not resolve.
+        assert!(g2.node(ghost).is_none(), "stale handle stays stale");
+
+        // The restored graph is still a working arena: it keeps counting and
+        // renumbering correctly as it mutates.
+        let mut g2 = g2;
+        let e3 = g2.add_edge(a, b).unwrap();
+        assert_eq!(g2.edge_count(), 3);
+        assert!((g2.edge(e3).unwrap().parallel_lane() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn empty_graph_round_trips() {
+        let g = Graph::new();
+        let json = serde_json::to_string(&g).unwrap();
+        let g2: Graph = serde_json::from_str(&json).unwrap();
+        assert_eq!(g2.node_count(), 0);
+        assert_eq!(g2.edge_count(), 0);
     }
 }

@@ -9,7 +9,9 @@ name = "layout-gui"
 path = "src/main.rs"
 
 [dependencies]
-layout-core = { workspace = true }
+# `serde` turns on the core's graph (de)serialization so we can persist the
+# laid-out graph (node positions + locks) across runs, not just the camera.
+layout-core = { workspace = true, features = ["serde"] }
 # `persistence` gives us eframe's storage layer (a RON file in the OS data dir),
 # so the view state survives a quit or a hot-reload restart.
 eframe = { workspace = true, features = ["persistence"] }
@@ -17,6 +19,11 @@ eframe = { workspace = true, features = ["persistence"] }
 serde = { workspace = true, features = ["derive"] }
 # Seedable PRNG for the demo-graph generator.
 fastrand = { workspace = true }
+
+[dev-dependencies]
+# The format eframe's storage layer uses; the persistence round-trip test
+# exercises `Persisted` through it directly.
+ron = "0.8"
 
 [lints]
 workspace = true
