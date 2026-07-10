@@ -382,8 +382,11 @@ fn paint_marquee(ui: &egui::Ui, response: &egui::Response, canvas: Rect, state: 
     let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40);
     let painter = ui.painter_at(canvas);
     let rect = Rect::from_two_pos(origin, current);
+    // Suffix Stroke's width literal: CI's newer rustc denies the f32 fallback
+    // for a bare float in `Stroke::new`'s `impl Into<f32>` argument (matching
+    // the `1.0_f32` already used elsewhere in this file).
     painter.rect_filled(rect, 2.0, fill);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.5, accent));
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.5_f32, accent));
 }
 
 /// Accent used for selected nodes and the rubber-band rectangle.
