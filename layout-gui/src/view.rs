@@ -232,7 +232,7 @@ fn paint(
             } else {
                 Color32::from_gray(255)
             };
-            painter.circle_stroke(center, r, Stroke::new(1.0, rim));
+            painter.circle_stroke(center, r, Stroke::new(1.0_f32, rim));
         }
         if let Some(label) = &node.label {
             draw_label(
