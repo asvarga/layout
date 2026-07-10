@@ -42,6 +42,9 @@ struct App {
     full_round: bool,
     demo_size: usize,
     seed: u64,
+    /// Which structural features a regenerated demo imposes (containers,
+    /// directed edges).
+    demo_options: demo::DemoOptions,
     /// Demo graph is (re)built on the next frame (needs font metrics).
     rebuild: bool,
     /// Fit the camera to the graph on the next frame (needs canvas size).
@@ -62,6 +65,11 @@ struct Persisted {
     budget_ms: f32,
     demo_size: usize,
     seed: u64,
+    /// Demo regeneration toggles. Defaults to both-on (via `serde(default)` on
+    /// `DemoOptions`) for saves written before they existed, matching the
+    /// pre-toggle demo.
+    #[serde(default)]
+    demo_options: demo::DemoOptions,
     /// The graph as it was left — positions, locks, labels, waypoints. Empty
     /// (via `serde(default)`) for saves written before this field existed, in
     /// which case we fall back to regenerating the demo.
@@ -87,6 +95,7 @@ impl Default for App {
             full_round: false,
             demo_size: 800,
             seed: 42,
+            demo_options: demo::DemoOptions::default(),
             rebuild: true,
             fit_view: true,
             max_label_height: 0.0,
@@ -114,6 +123,7 @@ impl App {
             budget_ms: self.budget_ms,
             demo_size: self.demo_size,
             seed: self.seed,
+            demo_options: self.demo_options,
             graph: self.layout.graph.clone(),
             clusters: self.clusters.iter().map(|(&id, &c)| (id, c)).collect(),
         }
@@ -124,6 +134,7 @@ impl App {
         self.budget_ms = saved.budget_ms;
         self.demo_size = saved.demo_size;
         self.seed = saved.seed;
+        self.demo_options = saved.demo_options;
         self.fit_view = false; // Keep the saved camera.
         if saved.graph.node_count() > 0 {
             // Resume the saved layout as-is: adopt the graph, restore its
@@ -170,11 +181,30 @@ impl App {
             // Padding so the background pill hugs the text with breathing room.
             Vec2::new(galley.size().x + 8.0, galley.size().y + 4.0)
         };
-        let demo = demo::generate(&mut self.layout, self.demo_size, self.seed, measure);
+        let demo = demo::generate(
+            &mut self.layout,
+            self.demo_size,
+            self.seed,
+            self.demo_options,
+            measure,
+        );
         self.clusters = demo.clusters.into_iter().collect();
         self.remeasure_labels();
         // The old selection referred to nodes that no longer exist.
         self.canvas.selected.clear();
+    }
+
+    /// Restore the tunable options — physics params, frame budget, and demo
+    /// structure toggles — to their initial defaults, then queue a demo rebuild
+    /// so the graph reflects them. The demo size and seed are kept as-is.
+    fn reset_options(&mut self) {
+        let defaults = App::default();
+        self.layout.params = layout_core::LayoutParams::default();
+        self.budget_ms = defaults.budget_ms;
+        self.full_round = defaults.full_round;
+        self.demo_options = defaults.demo_options;
+        self.rebuild = true;
+        self.fit_view = true;
     }
 
     // A linear run of UI sections; splitting it would only add indirection.
@@ -195,6 +225,22 @@ impl App {
                     self.rebuild = true;
                     self.fit_view = true;
                 }
+            }
+        });
+        // Structure toggles, applied on the next regenerate. Flipping one
+        // rebuilds in place (same seed) so the change is immediately visible.
+        ui.horizontal(|ui| {
+            let mut toggled = ui
+                .checkbox(&mut self.demo_options.containers, "containers")
+                .on_hover_text("Group clusters into nested containers.")
+                .changed();
+            toggled |= ui
+                .checkbox(&mut self.demo_options.directed, "directed")
+                .on_hover_text("Make intra-cluster links directed (for flow).")
+                .changed();
+            if toggled {
+                self.rebuild = true;
+                self.fit_view = true;
             }
         });
         if ui.button("🎲 Regenerate (new seed)").clicked() {
@@ -290,6 +336,16 @@ impl App {
             .changed();
         if changed {
             self.layout.reheat();
+        }
+        if ui
+            .button("↺ Reset to defaults")
+            .on_hover_text(
+                "Restore the physics, budget, and demo toggles to their initial \
+                 defaults and regenerate the demo (keeping the current size and seed).",
+            )
+            .clicked()
+        {
+            self.reset_options();
         }
         ui.separator();
 
@@ -511,9 +567,13 @@ mod tests {
         use layout_core::{Budget, Direction, Layout};
         let mut layout = Layout::new();
         // A stub `measure` — no font metrics needed off the main event loop.
-        let demo = crate::demo::generate(&mut layout, 800, 7, |t| {
-            Vec2::new(t.len() as f32 * 6.0, 12.0)
-        });
+        let demo = crate::demo::generate(
+            &mut layout,
+            800,
+            7,
+            crate::demo::DemoOptions::default(),
+            |t| Vec2::new(t.len() as f32 * 6.0, 12.0),
+        );
 
         assert_eq!(demo.clusters.len(), layout.graph.node_count());
         assert!(
@@ -553,5 +613,46 @@ mod tests {
             .container(id)
             .unwrap()
             .has_content()));
+    }
+
+    /// With both structure toggles off, the demo builds a flat, undirected
+    /// graph: no containers, no directed edges, every node uncontained — and it
+    /// still settles without panicking (the uncontained path once indexed an
+    /// empty container list).
+    #[test]
+    fn demo_toggles_off_gives_flat_undirected_graph() {
+        use crate::demo::DemoOptions;
+        use layout_core::{Budget, Layout};
+        let mut layout = Layout::new();
+        let options = DemoOptions {
+            containers: false,
+            directed: false,
+        };
+        let demo = crate::demo::generate(&mut layout, 800, 7, options, |t| {
+            Vec2::new(t.len() as f32 * 6.0, 12.0)
+        });
+
+        assert_eq!(demo.clusters.len(), layout.graph.node_count());
+        assert!(layout.graph.node_count() > 0, "still builds nodes");
+        assert_eq!(layout.graph.container_count(), 0, "no containers");
+        assert!(
+            layout
+                .graph
+                .node_ids()
+                .all(|id| layout.graph.node(id).unwrap().parent.is_none()),
+            "no node is contained"
+        );
+        assert!(
+            layout
+                .graph
+                .edge_ids()
+                .all(|e| !layout.graph.edge(e).unwrap().directed),
+            "no edge is directed"
+        );
+
+        // Settling doesn't panic without containers to snapshot.
+        for _ in 0..40 {
+            layout.step(Budget::FullRound);
+        }
     }
 }
