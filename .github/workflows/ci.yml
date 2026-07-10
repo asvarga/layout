@@ -36,6 +36,21 @@ jobs:
       - name: Test (core, default features)
         run: cargo test -p layout-core
 
+  # Keep the engine wasm-friendly: the core must build for the browser target
+  # (a planned frontend, and downstream consumers already ship wasm builds).
+  # Build-only — no wasm runtime in CI — but enough to catch a non-portable
+  # dependency or API creeping into the core.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable) + wasm target
+        run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build the engine for wasm
+        run: cargo build -p layout-core --target wasm32-unknown-unknown
+
   # Keep the nix dev shell green: check the flake and make sure the shell
   # evaluates and builds.
   nix:
