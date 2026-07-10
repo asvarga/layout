@@ -10,8 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 # `parallel` fans the engine's force passes across cores — the desktop app
-# wants the speed; the engine's default build stays dependency-free.
-layout-core = { workspace = true, features = ["parallel"] }
+# wants the speed; the engine's default build stays dependency-free. `serde`
+# turns on the core's graph (de)serialization so we can persist the laid-out
+# graph (node positions + locks) across runs, not just the camera.
+layout-core = { workspace = true, features = ["parallel", "serde"] }
 # `persistence` gives us eframe's storage layer (a RON file in the OS data dir),
 # so the view state survives a quit or a hot-reload restart.
 eframe = { workspace = true, features = ["persistence"] }
@@ -19,6 +21,11 @@ eframe = { workspace = true, features = ["persistence"] }
 serde = { workspace = true, features = ["derive"] }
 # Seedable PRNG for the demo-graph generator.
 fastrand = { workspace = true }
+
+[dev-dependencies]
+# The format eframe's storage layer uses; the persistence round-trip test
+# exercises `Persisted` through it directly.
+ron = "0.8"
 
 [lints]
 workspace = true

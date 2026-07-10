@@ -48,6 +48,23 @@
 //!
 //! See `docs/wiki/` in the repository for the design rationale and the
 //! research the algorithms are based on.
+//!
+//! ## Persistence (optional `serde` feature)
+//!
+//! The core is dependency-free by default. Enable the `serde` feature and the
+//! whole graph model — [`Vec2`], [`Node`], [`Edge`], [`Label`], [`Graph`], and
+//! [`LayoutParams`] — derives `Serialize`/`Deserialize`, so a laid-out graph
+//! can be saved and reloaded:
+//!
+//! ```toml
+//! layout-core = { version = "0.1", features = ["serde"] }
+//! ```
+//!
+//! A round-trip preserves the generational arena, so `NodeId`/`EdgeId` handles
+//! held across a save/load still resolve. After loading a graph into a fresh
+//! [`Layout`] (via the public [`Layout::graph`] field), call
+//! [`Layout::cool`] so the engine resumes from the restored positions instead
+//! of re-annealing from scratch.
 
 pub mod graph;
 pub mod layout;
