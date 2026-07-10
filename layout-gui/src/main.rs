@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use layout_core::{Budget, Graph, Layout, NodeId, Vec2};
+use layout_core::{Budget, Direction, Graph, Layout, NodeId, Vec2};
 use serde::{Deserialize, Serialize};
 
 use camera::Camera;
@@ -262,6 +262,37 @@ impl App {
         });
         ui.separator();
 
+        ui.label(egui::RichText::new("Clusters & flow").strong());
+        let p = &mut self.layout.params;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("flow")
+                .on_hover_text("Bias directed edges so each points this way (N/S/E/W).");
+            changed |= ui.selectable_value(&mut p.flow, None, "off").clicked();
+            for dir in Direction::all() {
+                let short = match dir {
+                    Direction::North => "N",
+                    Direction::South => "S",
+                    Direction::East => "E",
+                    Direction::West => "W",
+                };
+                changed |= ui.selectable_value(&mut p.flow, Some(dir), short).clicked();
+            }
+        });
+        changed |= ui
+            .add(egui::Slider::new(&mut p.flow_strength, 0.0..=1.0).text("flow strength"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut p.cluster_cohesion, 0.0..=0.3).text("cohesion"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut p.cluster_separation, 0.0..=2.0).text("separation"))
+            .changed();
+        if changed {
+            self.layout.reheat();
+        }
+        ui.separator();
+
         ui.label(egui::RichText::new("Status").strong());
         egui::Grid::new("status").num_columns(2).show(ui, |ui| {
             ui.label("nodes / edges");
@@ -270,6 +301,9 @@ impl App {
                 self.layout.graph.node_count(),
                 self.layout.graph.edge_count()
             ));
+            ui.end_row();
+            ui.label("containers");
+            ui.label(format!("{}", self.layout.graph.container_count()));
             ui.end_row();
             ui.label("fps");
             ui.label(format!("{:.0}", self.frames.fps()));
@@ -393,19 +427,24 @@ impl FrameClock {
 #[cfg(test)]
 mod tests {
     use super::{App, Camera, Persisted};
-    use layout_core::{Node, Vec2};
+    use layout_core::{Container, Node, Vec2};
 
     /// The persisted graph survives a round-trip through RON (eframe's storage
-    /// format): positions, locks, and cluster coloring all come back, and the
-    /// restored layout resumes settled rather than re-annealing.
+    /// format): positions, locks, cluster coloring, containers, and edge
+    /// direction all come back, and the restored layout resumes settled rather
+    /// than re-annealing.
     #[test]
     fn persisted_graph_round_trips_through_ron() {
         let mut app = App::default();
         // A tiny hand-built graph, so the test needs no font metrics.
-        let a = app.layout.graph.add_node(Node::new(Vec2::new(3.0, -4.0)));
+        let group = app.layout.graph.add_container(Container::new());
+        let a = app
+            .layout
+            .graph
+            .add_node(Node::new(Vec2::new(3.0, -4.0)).with_container(group));
         let b = app.layout.graph.add_node(Node::new(Vec2::new(5.0, 6.0)));
         app.layout.graph.node_mut(b).unwrap().locked = true;
-        app.layout.graph.add_edge(a, b);
+        app.layout.graph.add_directed_edge(a, b);
         app.clusters.insert(a, 0);
         app.clusters.insert(b, 2);
 
@@ -417,11 +456,15 @@ mod tests {
 
         assert_eq!(fresh.layout.graph.node_count(), 2);
         assert_eq!(fresh.layout.graph.edge_count(), 1);
+        assert_eq!(fresh.layout.graph.container_count(), 1);
         assert_eq!(
             fresh.layout.graph.node(a).unwrap().pos,
             Vec2::new(3.0, -4.0)
         );
+        assert_eq!(fresh.layout.graph.node(a).unwrap().parent, Some(group));
         assert!(fresh.layout.graph.node(b).unwrap().locked);
+        let edge = fresh.layout.graph.edge_ids().next().unwrap();
+        assert!(fresh.layout.graph.edge(edge).unwrap().directed);
         assert_eq!(fresh.clusters.get(&a), Some(&0));
         assert_eq!(fresh.clusters.get(&b), Some(&2));
         // Restored positions are kept: the engine resumes asleep, not hot.
@@ -458,5 +501,57 @@ mod tests {
         assert_eq!(app.demo_size, 200);
         // No saved graph => keep the default demo rebuild.
         assert!(app.rebuild);
+    }
+
+    /// Smoke-test the demo-generation path (the part of the GUI that runs
+    /// without a window): it builds clustered containers, mixes directed and
+    /// undirected edges, and settles without panicking under a chosen flow.
+    #[test]
+    fn demo_builds_nested_clusters_and_mixed_edges() {
+        use layout_core::{Budget, Direction, Layout};
+        let mut layout = Layout::new();
+        // A stub `measure` — no font metrics needed off the main event loop.
+        let demo = crate::demo::generate(&mut layout, 800, 7, |t| {
+            Vec2::new(t.len() as f32 * 6.0, 12.0)
+        });
+
+        assert_eq!(demo.clusters.len(), layout.graph.node_count());
+        assert!(
+            layout.graph.container_count() > 0,
+            "clusters became containers"
+        );
+        // Every node lands in a container.
+        assert!(layout
+            .graph
+            .node_ids()
+            .all(|id| layout.graph.node(id).unwrap().parent.is_some()));
+        // Nesting is present at this size (cluster containers under supers).
+        assert!(layout.graph.container_ids().any(|id| layout
+            .graph
+            .container(id)
+            .unwrap()
+            .parent()
+            .is_some()));
+        // The edge set mixes directed and undirected.
+        let directed = layout
+            .graph
+            .edge_ids()
+            .filter(|&e| layout.graph.edge(e).unwrap().directed)
+            .count();
+        let undirected = layout.graph.edge_count() - directed;
+        assert!(directed > 0 && undirected > 0, "demo should mix edge kinds");
+
+        // Settle a while under a flow direction, then verify boxes have real
+        // geometry — the GUI paints these each frame.
+        layout.params.flow = Some(Direction::South);
+        for _ in 0..40 {
+            layout.step(Budget::FullRound);
+        }
+        layout.graph.recompute_container_bounds();
+        assert!(layout.graph.container_ids().any(|id| layout
+            .graph
+            .container(id)
+            .unwrap()
+            .has_content()));
     }
 }

@@ -5,8 +5,14 @@
 //! links to one or two earlier nodes in its cluster (giving hubs and chains),
 //! and a few long-range edges tie clusters together. Every node gets a label;
 //! a sprinkling of edges get labels too, to exercise label avoidance.
+//!
+//! Clusters become real [`Container`]s — and, on larger graphs, are grouped
+//! under super-containers so nesting is on display. Intra-cluster links are
+//! *directed* (earlier → later, so hubs flow outward) while the long-range
+//! links stay undirected, exercising the mix; pick a flow direction in the GUI
+//! to watch the directed edges arrange into layers.
 
-use layout_core::{Label, Layout, Node, NodeId, Vec2};
+use layout_core::{Container, ContainerId, Label, Layout, Node, NodeId, Vec2};
 
 /// Which cluster each node belongs to, for coloring.
 pub struct DemoGraph {
@@ -27,33 +33,68 @@ pub fn generate(
     let spread = layout.params.ideal_edge_length;
     let ring_radius = spread * (n as f32).sqrt() / 3.0;
 
-    // Plan the structure first so radii can reflect final degrees.
+    // Plan the structure first so radii can reflect final degrees. Each planned
+    // edge is `(source, target, directed)`.
     let cluster_of = |i: usize| i * cluster_count / n.max(1);
     let cluster_start = |c: usize| (c * n).div_ceil(cluster_count);
-    let mut planned_edges: Vec<(usize, usize)> = Vec::new();
+    let mut planned_edges: Vec<(usize, usize, bool)> = Vec::new();
     let mut degree = vec![0u32; n];
     for i in 1..n {
         let c = cluster_of(i);
         let start = cluster_start(c);
         // One or two links back into this cluster (earlier nodes only, so
-        // early nodes become hubs).
+        // early nodes become hubs). Directed earlier → later.
         let intra_links = 1 + usize::from(rng.f32() < 0.3);
         for _ in 0..intra_links {
             if i > start {
                 let j = start + rng.usize(..(i - start));
-                planned_edges.push((i, j));
+                planned_edges.push((j, i, true));
                 degree[i] += 1;
                 degree[j] += 1;
             }
         }
-        // Occasional long-range edge to anywhere earlier.
+        // Occasional long-range edge to anywhere earlier — left undirected.
         if rng.f32() < 0.06 {
             let j = rng.usize(..i);
-            planned_edges.push((i, j));
+            planned_edges.push((i, j, false));
             degree[i] += 1;
             degree[j] += 1;
         }
     }
+
+    // A container per cluster. On larger graphs, group clusters under a handful
+    // of super-containers so the nesting is visible.
+    let super_count = (cluster_count / 3).clamp(1, 6);
+    let make_supers = super_count >= 2;
+    let supers: Vec<ContainerId> = if make_supers {
+        (0..super_count)
+            .map(|s| {
+                let text = format!("group {s}");
+                let label = Label::new(text.clone(), measure(&text));
+                layout
+                    .graph
+                    .add_container(Container::new().with_padding(22.0).with_label(label))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let super_of = |c: usize| (c * super_count) / cluster_count.max(1);
+    let cluster_containers: Vec<ContainerId> = (0..cluster_count)
+        .map(|c| {
+            let text = format!("c{c}");
+            let label = Label::new(text.clone(), measure(&text));
+            let id = layout
+                .graph
+                .add_container(Container::new().with_padding(10.0).with_label(label));
+            if make_supers {
+                layout
+                    .graph
+                    .set_container_parent(id, Some(supers[super_of(c)]));
+            }
+            id
+        })
+        .collect();
 
     let mut ids: Vec<NodeId> = Vec::with_capacity(n);
     let mut clusters = Vec::with_capacity(n);
@@ -68,14 +109,20 @@ pub fn generate(
         let id = layout.graph.add_node(
             Node::new(center + jitter)
                 .with_radius(radius)
-                .with_label(label),
+                .with_label(label)
+                .with_container(cluster_containers[c]),
         );
         ids.push(id);
         clusters.push((id, c));
     }
 
-    for (k, &(i, j)) in planned_edges.iter().enumerate() {
-        let Some(edge_id) = layout.graph.add_edge(ids[i], ids[j]) else {
+    for (k, &(src, dst, directed)) in planned_edges.iter().enumerate() {
+        let edge_id = if directed {
+            layout.graph.add_directed_edge(ids[src], ids[dst])
+        } else {
+            layout.graph.add_edge(ids[src], ids[dst])
+        };
+        let Some(edge_id) = edge_id else {
             continue;
         };
         // Label a sprinkling of edges to exercise edge-label avoidance.

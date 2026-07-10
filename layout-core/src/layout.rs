@@ -70,7 +70,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::graph::{Graph, Label};
+use crate::graph::{Direction, Graph, Label};
 use crate::math::Vec2;
 use crate::quadtree::{Body, ForceSource, QuadTree};
 
@@ -125,10 +125,42 @@ pub struct LayoutParams {
     /// After re-enabling, call [`Layout::wake`] so labels that froze
     /// mid-overlap resolve.
     pub simulate_labels: bool,
+    /// Global flow direction for directed edges: `Some(dir)` biases every
+    /// [directed edge](crate::Edge::directed) so its target sits `dir`-ward of
+    /// its source (à la Graphviz `rankdir`). `None` disables the bias — an
+    /// undirected layout. Undirected edges never feel it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub flow: Option<Direction>,
+    /// Strength of the directed-edge flow bias (only used when `flow` is set).
+    #[cfg_attr(feature = "serde", serde(default = "default_flow_strength"))]
+    pub flow_strength: f32,
+    /// How strongly a container's member nodes are drawn toward its center, so
+    /// clusters stay compact. 0 disables clustering cohesion.
+    #[cfg_attr(feature = "serde", serde(default = "default_cluster_cohesion"))]
+    pub cluster_cohesion: f32,
+    /// How strongly overlapping sibling containers push apart, so nested boxes
+    /// stay legible. 0 lets containers overlap freely.
+    #[cfg_attr(feature = "serde", serde(default = "default_cluster_separation"))]
+    pub cluster_separation: f32,
     /// Per-round decay of alpha toward its target (0..1).
     pub alpha_decay: f32,
     /// Below this alpha the simulation is considered settled and sleeps.
     pub alpha_min: f32,
+}
+
+#[cfg(feature = "serde")]
+fn default_flow_strength() -> f32 {
+    0.15
+}
+
+#[cfg(feature = "serde")]
+fn default_cluster_cohesion() -> f32 {
+    0.02
+}
+
+#[cfg(feature = "serde")]
+fn default_cluster_separation() -> f32 {
+    0.5
 }
 
 impl Default for LayoutParams {
@@ -153,6 +185,10 @@ impl Default for LayoutParams {
             label_gap: 5.0,
             label_max_offset: 80.0,
             simulate_labels: true,
+            flow: None,
+            flow_strength: 0.15,
+            cluster_cohesion: 0.02,
+            cluster_separation: 0.5,
             alpha_decay: 0.02,
             alpha_min: 0.005,
         }
@@ -230,6 +266,21 @@ struct EdgeUpdate {
     label_force: Option<Vec2>,
 }
 
+/// Per-round, per-container scratch the node compute pass reads. Rebuilt at
+/// each round start alongside the quadtrees, so container forces stay
+/// consistent for the whole round (like the Barnes–Hut snapshot) and remain
+/// safe to read from the parallel compute pass.
+#[derive(Clone, Copy, Default)]
+struct ContainerScratch {
+    /// Center of the container's box (cohesion attractor).
+    center: Vec2,
+    /// Translation from sibling-overlap separation, applied to every member.
+    sep_force: Vec2,
+    /// Parent container slot, for walking a node's ancestor chain.
+    parent_slot: Option<usize>,
+    has_content: bool,
+}
+
 /// The engine: owns the graph, the parameters, and all simulation state.
 pub struct Layout {
     pub graph: Graph,
@@ -241,6 +292,8 @@ pub struct Layout {
     rounds: u64,
     node_tree: QuadTree,
     labels: LabelField,
+    /// Indexed by container slot; see [`ContainerScratch`].
+    container_scratch: Vec<ContainerScratch>,
 }
 
 /// Elements per chunk between budget checks. Larger when the force passes run
@@ -284,6 +337,7 @@ impl Layout {
                 infos: Vec::new(),
                 max_reach: 0.0,
             },
+            container_scratch: Vec::new(),
         }
     }
 
@@ -483,6 +537,10 @@ impl Layout {
         }
         self.node_tree = QuadTree::build(bodies);
 
+        // Container geometry + forces refresh every round, independent of label
+        // physics, so cluster boxes stay accurate even with labels off.
+        self.rebuild_container_scratch();
+
         // The label field only exists to push labels around: skip building it
         // (edge waypoints included) when label physics is off or the graph has
         // no labels at all.
@@ -560,6 +618,90 @@ impl Layout {
         };
     }
 
+    /// Refresh container bounds and the per-container scratch (centers, parent
+    /// links, and the sibling-separation translation). Runs once per round.
+    fn rebuild_container_scratch(&mut self) {
+        let cn = self.graph.container_slot_count();
+        self.container_scratch.clear();
+        if cn == 0 {
+            return;
+        }
+        self.graph.recompute_container_bounds();
+
+        let mut scratch = vec![ContainerScratch::default(); cn];
+        for (i, s) in scratch.iter_mut().enumerate() {
+            if let Some(c) = self.graph.container_at_slot(i) {
+                if c.has_content() {
+                    s.has_content = true;
+                    s.center = c.center();
+                    s.parent_slot = c.parent().and_then(|p| self.graph.container_slot_of(p));
+                }
+            }
+        }
+
+        // Push overlapping *sibling* containers apart (same parent, both
+        // non-empty). O(k²) over containers — fine for the tens of clusters a
+        // graph typically has. The push is stored as a per-container force and
+        // applied to every member during the node pass, so the whole cluster
+        // slides together.
+        let sep = self.params.cluster_separation;
+        if sep > 0.0 {
+            let live: Vec<usize> = (0..cn).filter(|&i| scratch[i].has_content).collect();
+            for a in 0..live.len() {
+                for b in (a + 1)..live.len() {
+                    let (i, j) = (live[a], live[b]);
+                    if scratch[i].parent_slot != scratch[j].parent_slot {
+                        continue; // Only siblings separate; a child sits inside its parent.
+                    }
+                    let (imin, imax) = self.graph.container_at_slot(i).unwrap().bounds();
+                    let (jmin, jmax) = self.graph.container_at_slot(j).unwrap().bounds();
+                    let push = rect_separation(
+                        (imin + imax) / 2.0,
+                        (imax - imin) / 2.0,
+                        (jmin + jmax) / 2.0,
+                        (jmax - jmin) / 2.0,
+                        0.0,
+                    );
+                    if let Some(push) = push {
+                        let f = push * (sep * 0.5);
+                        scratch[i].sep_force += f;
+                        scratch[j].sep_force -= f;
+                    }
+                }
+            }
+        }
+
+        self.container_scratch = scratch;
+    }
+
+    /// Accumulated container force on a node at `pos` whose ancestor container
+    /// chain starts at slot `start`: cohesion toward each ancestor's center
+    /// (weaker higher up) plus each ancestor's separation translation (full
+    /// weight, so nested clusters move rigidly with their parents).
+    fn container_force(&self, pos: Vec2, start: Option<usize>) -> Vec2 {
+        let mut force = Vec2::ZERO;
+        let mut cur = start;
+        let mut level = 0i32;
+        let mut guard = 0;
+        while let Some(ci) = cur {
+            let Some(sc) = self.container_scratch.get(ci) else {
+                break;
+            };
+            if sc.has_content {
+                let weight = self.params.cluster_cohesion * 0.5f32.powi(level);
+                force += (sc.center - pos) * weight;
+                force += sc.sep_force;
+            }
+            cur = sc.parent_slot;
+            level += 1;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        force
+    }
+
     /// Update a contiguous range of node slots.
     ///
     /// Serial builds sweep in order; with the `parallel` feature the forces
@@ -615,6 +757,7 @@ impl Layout {
     fn compute_node_update(&self, slot: usize) -> Option<NodeUpdate> {
         let node = self.graph.node_at_slot(slot)?;
         let (pos, radius, mass, locked) = (node.pos, node.radius, node.mass(), node.locked);
+        let parent = node.parent;
         let params = &self.params;
 
         let force = if locked {
@@ -676,6 +819,25 @@ impl Layout {
                     force += delta / dist
                         * (params.spring_stiffness * (dist - params.ideal_edge_length));
                 }
+
+                // Directional flow: bias a directed edge so its target sits one
+                // edge length `dir`-ward of its source. Enforced only along the
+                // flow axis; the isotropic spring/repulsion handle the spread
+                // perpendicular to it. Undirected edges skip this entirely.
+                if edge.directed {
+                    if let Some(dir) = params.flow {
+                        let d = dir.unit();
+                        let this_is_source = edge.a.index() as usize == slot;
+                        // Where `other` should sit along `d`, relative to us.
+                        let want = if this_is_source {
+                            params.ideal_edge_length
+                        } else {
+                            -params.ideal_edge_length
+                        };
+                        let along = delta.dot(d);
+                        force += d * (params.flow_strength * (along - want));
+                    }
+                }
             }
 
             // Gravity: a linear spring toward `center`. A constant-magnitude
@@ -687,6 +849,12 @@ impl Layout {
             // grows (layout radius ~ sqrt(n)). Its pull still fades to nothing
             // at the center, so nodes there don't jitter.
             force += (params.center - pos) * (params.gravity * mass / params.ideal_edge_length);
+
+            // Container cohesion + sibling separation, summed over the node's
+            // ancestor container chain (a no-op for an unparented node).
+            let start = parent.and_then(|c| self.graph.container_slot_of(c));
+            force += self.container_force(pos, start);
+
             Some(force)
         };
 
@@ -942,7 +1110,7 @@ fn jitter_dir(seed: u64, round: u64) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::{Budget, Layout, LayoutParams};
-    use crate::graph::{Label, Node};
+    use crate::graph::{Container, Direction, Label, Node, NodeId};
     use crate::math::Vec2;
 
     fn settle(layout: &mut Layout, max_rounds: usize) {
@@ -1282,6 +1450,132 @@ mod tests {
             "settled layout spread on re-annealing: {base:.0} -> {after:.0} \
              ({:.2}x); a settled layout should be a stable fixed point",
             after / base
+        );
+    }
+
+    // Lock a source at the origin, connect a free target with one *directed*
+    // edge, settle under `dir`, and return (target - source).
+    fn settle_directed(dir: Direction) -> Vec2 {
+        let mut layout = Layout::new();
+        layout.params.flow = Some(dir);
+        let a = layout.graph.add_node(Node::new(Vec2::ZERO));
+        layout.graph.node_mut(a).unwrap().locked = true;
+        // Start the target off-axis so the flow has to actively move it.
+        let b = layout.graph.add_node(Node::new(Vec2::new(30.0, -30.0)));
+        layout.graph.add_directed_edge(a, b);
+        settle(&mut layout, 2000);
+        layout.graph.node(b).unwrap().pos - layout.graph.node(a).unwrap().pos
+    }
+
+    #[test]
+    fn directed_edge_flows_in_the_configured_direction() {
+        // World +y is down, so "south" means the target settles below.
+        let south = settle_directed(Direction::South);
+        assert!(
+            south.y > 20.0,
+            "target should sit south of source: {south:?}"
+        );
+        let east = settle_directed(Direction::East);
+        assert!(east.x > 20.0, "target should sit east of source: {east:?}");
+        let north = settle_directed(Direction::North);
+        assert!(
+            north.y < -20.0,
+            "target should sit north of source: {north:?}"
+        );
+    }
+
+    #[test]
+    fn undirected_edges_ignore_flow() {
+        // Same flow, but an *undirected* edge: the bias must not apply. Start
+        // the free node due east; it should stay roughly east, not swing south.
+        let mut layout = Layout::new();
+        layout.params.flow = Some(Direction::South);
+        let a = layout.graph.add_node(Node::new(Vec2::ZERO));
+        layout.graph.node_mut(a).unwrap().locked = true;
+        let b = layout.graph.add_node(Node::new(Vec2::new(60.0, 0.0)));
+        layout.graph.add_edge(a, b); // undirected
+        settle(&mut layout, 2000);
+        let d = layout.graph.node(b).unwrap().pos - layout.graph.node(a).unwrap().pos;
+        assert!(d.x.abs() > 20.0, "undirected node kept its spread: {d:?}");
+        assert!(
+            d.y.abs() < d.x.abs(),
+            "flow must not drag an undirected edge south: {d:?}"
+        );
+    }
+
+    #[test]
+    fn container_members_cluster_and_siblings_separate() {
+        let mut layout = Layout::new();
+        layout.params.cluster_cohesion = 0.1;
+        layout.params.cluster_separation = 1.0;
+        let c1 = layout.graph.add_container(Container::new());
+        let c2 = layout.graph.add_container(Container::new());
+        // Interleave both clusters' nodes tightly around the origin, so only
+        // the container forces can pull them into two groups.
+        let mut m1 = Vec::new();
+        let mut m2 = Vec::new();
+        for i in 0..6 {
+            let t = i as f32;
+            m1.push(
+                layout.graph.add_node(
+                    Node::new(Vec2::new(t.cos() * 5.0, t.sin() * 5.0)).with_container(c1),
+                ),
+            );
+            m2.push(
+                layout.graph.add_node(
+                    Node::new(Vec2::new(t.sin() * 5.0, t.cos() * 5.0)).with_container(c2),
+                ),
+            );
+        }
+        settle(&mut layout, 3000);
+
+        let centroid = |layout: &Layout, ids: &[NodeId]| {
+            let mut sum = Vec2::ZERO;
+            for &id in ids {
+                sum += layout.graph.node(id).unwrap().pos;
+            }
+            sum / ids.len() as f32
+        };
+        let spread = |layout: &Layout, ids: &[NodeId], c: Vec2| {
+            ids.iter()
+                .map(|&id| layout.graph.node(id).unwrap().pos.distance(c))
+                .fold(0.0, f32::max)
+        };
+        let c1c = centroid(&layout, &m1);
+        let c2c = centroid(&layout, &m2);
+        let gap = c1c.distance(c2c);
+        assert!(
+            gap > 40.0,
+            "sibling clusters should separate, gap only {gap}"
+        );
+        assert!(
+            spread(&layout, &m1, c1c) < gap && spread(&layout, &m2, c2c) < gap,
+            "each cluster should be tighter than the gap between them"
+        );
+    }
+
+    #[test]
+    fn nested_container_boxes_stay_enclosed_after_settling() {
+        let mut layout = Layout::new();
+        let outer = layout.graph.add_container(Container::new());
+        let inner = layout.graph.add_container(Container::new());
+        layout.graph.set_container_parent(inner, Some(outer));
+        for i in 0..4 {
+            let t = i as f32;
+            layout
+                .graph
+                .add_node(Node::new(Vec2::new(t * 3.0, -t * 3.0)).with_container(outer));
+            layout
+                .graph
+                .add_node(Node::new(Vec2::new(-t * 3.0, t * 3.0)).with_container(inner));
+        }
+        settle(&mut layout, 1500);
+        layout.graph.recompute_container_bounds();
+        let (omin, omax) = layout.graph.container(outer).unwrap().bounds();
+        let (imin, imax) = layout.graph.container(inner).unwrap().bounds();
+        assert!(
+            omin.x <= imin.x && omin.y <= imin.y && omax.x >= imax.x && omax.y >= imax.y,
+            "outer box {omin:?}..{omax:?} must enclose inner {imin:?}..{imax:?}"
         );
     }
 
