@@ -11,7 +11,7 @@ implements it.
 | --- | --- | --- |
 | Repulsion | `k_r · m_a · m_b / d` between all pairs | ForceAtlas2's degree-weighted linear repulsion: hubs (`mass = 1 + degree`) claim more space, which stabilizes dense centers. Approximated with Barnes–Hut (below). |
 | Springs | `k_s · (d − L)` along each edge | Classic Fruchterman–Reingold-style attraction toward an ideal length `L`; more intuitive to tune than FA2's raw linear attraction. |
-| Gravity | constant magnitude toward the center, fading inside one edge length | FA2-style: distance-independent so large graphs aren't crushed inward; keeps disconnected components from drifting off; the fade-out prevents jitter at the center. |
+| Gravity | a spring toward the center, `k_g · (center − p) / L` (linear in distance) | Gives the layout a compact, stable equilibrium and keeps disconnected components from drifting off. A *constant-magnitude* pull (the FA2 choice) balances the `1/d` repulsion only at a radius that grows with node count, so the graph balloons and re-annealing a settled layout keeps spreading it apart (issue #7); a spring holds node density roughly constant (radius ~ √n) and returns a re-heated layout to the same size. Its pull still fades to nothing at the center, so nodes there don't jitter. |
 | Overlap separation | linear in overlap depth, short range only | Keeps node discs (plus padding) from intersecting. Exact, because Barnes–Hut always opens nearby cells fully. |
 
 ## Barnes–Hut approximation

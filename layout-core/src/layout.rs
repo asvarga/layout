@@ -12,9 +12,13 @@
 //! - **Springs** along edges, `k_s · (d − L)` toward an ideal length `L`
 //!   (Fruchterman–Reingold style; more intuitive to tune than FA2's pure
 //!   attraction).
-//! - **Gravity**: a constant-magnitude pull toward the center (FA2-style, so
-//!   large graphs aren't crushed) that fades inside one edge length to avoid
-//!   jitter; it keeps disconnected components from drifting apart.
+//! - **Gravity**: a spring pulling each node toward the center, so the layout
+//!   has a compact, stable equilibrium and keeps disconnected components from
+//!   drifting apart. It's linear in distance (fading to nothing at the center,
+//!   to avoid jitter there); unlike a constant-magnitude pull it holds node
+//!   density roughly constant as the graph grows, instead of letting the graph
+//!   balloon — and re-annealing a settled layout returns it to the same size
+//!   rather than spreading it further apart.
 //!
 //! Integration is semi-implicit Euler with velocity damping, à la d3-force:
 //! forces are scaled by a global *alpha* that decays each round, so the layout
@@ -81,7 +85,9 @@ pub struct LayoutParams {
     pub spring_stiffness: f32,
     /// Ideal edge length `L` in world units.
     pub ideal_edge_length: f32,
-    /// Constant-magnitude pull toward `center`.
+    /// Strength of the spring pulling each node toward `center` (per unit of
+    /// `ideal_edge_length` away). Linear in distance, so the layout keeps a
+    /// compact, stable size instead of ballooning.
     pub gravity: f32,
     /// Where gravity pulls to.
     pub center: Vec2,
@@ -672,13 +678,15 @@ impl Layout {
                 }
             }
 
-            // Constant-magnitude gravity, fading out near the center.
-            let to_center = params.center - pos;
-            let dist = to_center.length();
-            if dist > 1e-3 {
-                let fade = (dist / params.ideal_edge_length).min(1.0);
-                force += to_center / dist * (params.gravity * mass * fade);
-            }
+            // Gravity: a linear spring toward `center`. A constant-magnitude
+            // pull (the FA2 choice) balances the 1/d repulsion only at a
+            // radius that grows with the node count, so the graph balloons and
+            // every re-anneal spreads a settled layout further apart (#7). A
+            // spring gives a compact equilibrium that re-heating returns to
+            // unchanged, and holds node density roughly constant as the graph
+            // grows (layout radius ~ sqrt(n)). Its pull still fades to nothing
+            // at the center, so nodes there don't jitter.
+            force += (params.center - pos) * (params.gravity * mass / params.ideal_edge_length);
             Some(force)
         };
 
@@ -1219,6 +1227,62 @@ mod tests {
             .pos
             .distance(layout.graph.node(ids[19]).unwrap().pos);
         assert!(d > 1.0);
+    }
+
+    /// Regression for #7: interacting must not make the graph "spread further
+    /// and further apart". A settled layout has to be a stable fixed point —
+    /// re-annealing it (which every drag/edit does) returns it to roughly the
+    /// same size instead of ratcheting it larger each time. With the old
+    /// constant-magnitude gravity this span grew without bound (~2.5x and
+    /// climbing over these cycles); the linear spring holds it compact.
+    #[test]
+    fn reannealing_a_settled_layout_does_not_spread_it() {
+        let mut layout = Layout::new();
+        // A deterministic connected graph (no rand dependency): each node
+        // links back to a pseudo-random earlier node, giving the sprawling,
+        // sparsely-connected structure whose equilibrium the old constant
+        // gravity could not contain.
+        let n = 120;
+        let mut rng: u64 = 0x1234_5678;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let ids: Vec<_> = (0..n)
+            .map(|i| {
+                let a = i as f32 * 0.7;
+                layout
+                    .graph
+                    .add_node(Node::new(Vec2::new(a.cos() * 40.0, a.sin() * 40.0)))
+            })
+            .collect();
+        for i in 1..n {
+            let j = (next() as usize) % i;
+            layout.graph.add_edge(ids[i], ids[j]);
+        }
+        settle(&mut layout, 3000);
+
+        let span = |l: &Layout| {
+            let (min, max) = l.bounding_box().unwrap();
+            (max - min).length()
+        };
+        let base = span(&layout);
+
+        // Re-anneal from full temperature many times over, as repeated
+        // interaction would. The size must stay bounded, not keep climbing.
+        for _ in 0..10 {
+            layout.reheat();
+            settle(&mut layout, 3000);
+        }
+        let after = span(&layout);
+        assert!(
+            after < base * 1.6,
+            "settled layout spread on re-annealing: {base:.0} -> {after:.0} \
+             ({:.2}x); a settled layout should be a stable fixed point",
+            after / base
+        );
     }
 
     /// Scale smoke test, excluded from normal runs. Run with:
