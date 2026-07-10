@@ -1,7 +1,11 @@
 //! The graph canvas: rendering and direct manipulation.
 //!
 //! Interactions:
-//! - drag a node to move it (the simulation stays warm and flows around it)
+//! - drag a node to move it (the simulation stays warm and flows around it);
+//!   dragging a node that's part of the selection moves the whole selection
+//! - click a node to select it, shift-click to add/remove; click empty space
+//!   to clear the selection
+//! - shift-drag empty space to rubber-band select every node in the rectangle
 //! - double-click a node to lock/unlock it (locked nodes never move; shown
 //!   with an accent ring)
 //! - drag empty space to pan, scroll/pinch to zoom (anchored at the pointer)
@@ -10,10 +14,10 @@
 //! only draw once they'd be legible at the current zoom, so a 5000-node
 //! graph doesn't drown the painter in unreadable text.
 
-use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Shape, Stroke};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 use eframe::epaint::QuadraticBezierShape;
 use layout_core::{Layout, NodeId, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::camera::Camera;
 
@@ -22,14 +26,23 @@ use crate::camera::Camera;
 pub enum Drag {
     #[default]
     None,
+    /// Moving a single node (pointer-follow).
     Node(NodeId),
+    /// Moving every selected node together.
+    Group,
     Pan,
+    /// Rubber-band selection; `origin` is the press point in screen space.
+    Select {
+        origin: Pos2,
+    },
 }
 
 pub struct CanvasState {
     pub camera: Camera,
     pub drag: Drag,
     pub hovered: Option<NodeId>,
+    /// Currently selected nodes.
+    pub selected: HashSet<NodeId>,
 }
 
 /// Node fill colors by cluster: evenly spread hues, theme-aware lightness.
@@ -69,6 +82,7 @@ pub fn show(
     let (canvas, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     handle_input(ui, &response, canvas, layout, state);
     paint(ui, canvas, layout, state, colors);
+    paint_marquee(ui, &response, canvas, state);
     hover_tooltip(&response, layout, state);
 }
 
@@ -83,13 +97,26 @@ fn handle_input(
         .hover_pos()
         .map(|p| state.camera.to_world(canvas, p));
     state.hovered = pointer_world.and_then(|p| hit_test(layout, p, 4.0 / state.camera.zoom));
+    let shift = ui.input(|i| i.modifiers.shift);
 
     if response.drag_started() {
         state.drag = match state.hovered {
             Some(id) => {
                 layout.set_interacting(true);
-                Drag::Node(id)
+                // Grabbing a node that's part of a multi-node selection moves
+                // the whole group; otherwise it's a plain single-node drag.
+                if state.selected.len() > 1 && state.selected.contains(&id) {
+                    Drag::Group
+                } else {
+                    Drag::Node(id)
+                }
             }
+            // Shift-drag over empty space rubber-band selects; a plain drag pans.
+            None if shift => Drag::Select {
+                origin: response
+                    .interact_pointer_pos()
+                    .unwrap_or_else(|| canvas.center()),
+            },
             None => Drag::Pan,
         };
     }
@@ -101,15 +128,45 @@ fn handle_input(
                     node.vel = Vec2::ZERO;
                 }
             }
+            Drag::Group => {
+                let delta = response.drag_delta() / state.camera.zoom;
+                let world_delta = Vec2::new(delta.x, delta.y);
+                for &id in &state.selected {
+                    if let Some(node) = layout.graph.node_mut(id) {
+                        node.pos += world_delta;
+                        node.vel = Vec2::ZERO;
+                    }
+                }
+            }
             Drag::Pan => state.camera.pan_pixels(response.drag_delta()),
-            Drag::None => {}
+            Drag::Select { .. } | Drag::None => {}
         }
     }
     if response.drag_stopped() {
-        if let Drag::Node(_) = state.drag {
-            layout.set_interacting(false);
+        match state.drag {
+            Drag::Node(_) | Drag::Group => layout.set_interacting(false),
+            Drag::Select { origin } => select_within(layout, state, canvas, origin, response),
+            Drag::Pan | Drag::None => {}
         }
         state.drag = Drag::None;
+    }
+    if response.clicked() {
+        match state.hovered {
+            // Shift-click toggles a node; a plain click selects only it.
+            Some(id) => {
+                if shift {
+                    if !state.selected.remove(&id) {
+                        state.selected.insert(id);
+                    }
+                } else {
+                    state.selected.clear();
+                    state.selected.insert(id);
+                }
+            }
+            // Clicking empty space clears the selection (unless extending it).
+            None if !shift => state.selected.clear(),
+            None => {}
+        }
     }
     if response.double_clicked() {
         if let Some(id) = state.hovered {
@@ -137,6 +194,9 @@ fn handle_input(
     }
 }
 
+// One straight-line pass over edges then nodes; splitting it would only add
+// indirection without making the rendering order any clearer.
+#[allow(clippy::too_many_lines)]
 fn paint(
     ui: &egui::Ui,
     canvas: Rect,
@@ -204,6 +264,7 @@ fn paint(
     } else {
         Color32::from_rgb(200, 120, 0)
     };
+    let sel_ring = selection_color(dark);
     for node_id in layout.graph.node_ids().collect::<Vec<_>>() {
         let Some(node) = layout.graph.node(node_id) else {
             continue;
@@ -233,6 +294,14 @@ fn paint(
                 Color32::from_gray(255)
             };
             painter.circle_stroke(center, r, Stroke::new(1.0_f32, rim));
+        }
+        if state.selected.contains(&node_id) {
+            // Selection ring sits just outside the node (and any lock ring).
+            painter.circle_stroke(
+                center,
+                r + (2.5 * zoom).max(2.0),
+                Stroke::new((2.0 * zoom).clamp(1.4, 4.0), sel_ring),
+            );
         }
         if let Some(label) = &node.label {
             draw_label(
@@ -268,6 +337,61 @@ fn hover_tooltip(response: &egui::Response, layout: &Layout, state: &CanvasState
                 response.clone().on_hover_text(text);
             }
         }
+    }
+}
+
+/// Replace the selection with every node whose center lies inside the
+/// rubber-band rectangle spanning `origin` and the current pointer (both in
+/// screen space).
+fn select_within(
+    layout: &Layout,
+    state: &mut CanvasState,
+    canvas: Rect,
+    origin: Pos2,
+    response: &egui::Response,
+) {
+    let Some(current) = response.interact_pointer_pos() else {
+        return;
+    };
+    let a = state.camera.to_world(canvas, origin);
+    let b = state.camera.to_world(canvas, current);
+    let min = a.min_components(b);
+    let max = a.max_components(b);
+    state.selected.clear();
+    for id in layout.graph.node_ids().collect::<Vec<_>>() {
+        let Some(node) = layout.graph.node(id) else {
+            continue;
+        };
+        let p = node.pos;
+        if p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y {
+            state.selected.insert(id);
+        }
+    }
+}
+
+/// While a rubber-band drag is active, draw the selection rectangle.
+fn paint_marquee(ui: &egui::Ui, response: &egui::Response, canvas: Rect, state: &CanvasState) {
+    let Drag::Select { origin } = state.drag else {
+        return;
+    };
+    let Some(current) = response.interact_pointer_pos() else {
+        return;
+    };
+    let dark = ui.visuals().dark_mode;
+    let accent = selection_color(dark);
+    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40);
+    let painter = ui.painter_at(canvas);
+    let rect = Rect::from_two_pos(origin, current);
+    painter.rect_filled(rect, 2.0, fill);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.5, accent));
+}
+
+/// Accent used for selected nodes and the rubber-band rectangle.
+fn selection_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(96, 176, 255)
+    } else {
+        Color32::from_rgb(20, 110, 220)
     }
 }
 
