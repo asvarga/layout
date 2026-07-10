@@ -13,6 +13,11 @@ implements it.
 | Springs | `k_s · (d − L)` along each edge | Classic Fruchterman–Reingold-style attraction toward an ideal length `L`; more intuitive to tune than FA2's raw linear attraction. |
 | Gravity | a spring toward the center, `k_g · (center − p) / L` (linear in distance) | Gives the layout a compact, stable equilibrium and keeps disconnected components from drifting off. A *constant-magnitude* pull (the FA2 choice) balances the `1/d` repulsion only at a radius that grows with node count, so the graph balloons and re-annealing a settled layout keeps spreading it apart (issue #7); a spring holds node density roughly constant (radius ~ √n) and returns a re-heated layout to the same size. Its pull still fades to nothing at the center, so nodes there don't jitter. |
 | Overlap separation | linear in overlap depth, short range only | Keeps node discs (plus padding) from intersecting. Exact, because Barnes–Hut always opens nearby cells fully. |
+| Cluster cohesion | pull toward each ancestor container's center, decaying up the chain | Keeps a [container](clusters-and-flow.md)'s members grouped and sub-clusters inside their parent. A no-op for unparented nodes. |
+| Directed-edge flow | axial spring toward one `ideal_edge_length` `dir`-ward of the source | Biases [directed edges](clusters-and-flow.md) to flow N/S/E/W (like Graphviz `rankdir`), constraining only the flow axis so the graph still spreads sideways. |
+
+(Sibling containers also push apart once per round — see
+[Clusters & flow](clusters-and-flow.md).)
 
 ## Barnes–Hut approximation
 

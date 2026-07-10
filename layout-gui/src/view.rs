@@ -14,11 +14,13 @@
 //!
 //! Rendering scales: everything outside the viewport is culled, and labels
 //! only draw once they'd be legible at the current zoom, so a 5000-node
-//! graph doesn't drown the painter in unreadable text.
+//! graph doesn't drown the painter in unreadable text. Containers paint as
+//! translucent panels behind the graph (outermost first, so nesting reads),
+//! and directed edges get an arrowhead at their target.
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 use eframe::epaint::QuadraticBezierShape;
-use layout_core::{Layout, NodeId, Vec2};
+use layout_core::{Container, ContainerId, Layout, NodeId, Vec2};
 use std::collections::{HashMap, HashSet};
 
 use crate::camera::Camera;
@@ -87,6 +89,9 @@ pub fn show(
 ) {
     let (canvas, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     handle_input(ui, &response, canvas, layout, state);
+    // Refresh container boxes from the just-updated positions so the panels we
+    // paint hug their members even while the simulation is asleep.
+    layout.graph.recompute_container_bounds();
     paint(ui, canvas, layout, state, colors);
     paint_selection_box(ui, canvas, layout, state);
     paint_marquee(ui, &response, canvas, state);
@@ -254,12 +259,71 @@ fn paint(
     let in_view =
         |p: Vec2| p.x >= view_min.x && p.x <= view_max.x && p.y >= view_min.y && p.y <= view_max.y;
 
+    // Containers first, so they sit as panels behind the graph. Shallow
+    // (outermost) boxes paint first; nested children draw on top of them, so
+    // stacked translucent fills read as nesting.
+    let mut boxes: Vec<(u32, usize, ContainerId)> = layout
+        .graph
+        .container_ids()
+        .enumerate()
+        .filter_map(|(color_idx, id)| {
+            let c = layout.graph.container(id)?;
+            c.has_content()
+                .then(|| (container_depth(layout, id), color_idx, id))
+        })
+        .collect();
+    boxes.sort_by_key(|&(depth, _, _)| depth);
+    for (depth, color_idx, id) in boxes {
+        let c = layout.graph.container(id).unwrap();
+        let (wmin, wmax) = c.bounds();
+        if wmax.x < view_min.x || wmin.x > view_max.x || wmax.y < view_min.y || wmin.y > view_max.y
+        {
+            continue; // Off-screen.
+        }
+        let rect = Rect::from_two_pos(
+            state.camera.to_screen(canvas, wmin),
+            state.camera.to_screen(canvas, wmax),
+        );
+        let hue = cluster_color(color_idx, dark);
+        // Deeper boxes get a touch more fill so nesting is legible.
+        let fill_alpha = (18 + depth * 10).min(52) as u8;
+        let fill = Color32::from_rgba_unmultiplied(hue.r(), hue.g(), hue.b(), fill_alpha);
+        let stroke_color = Color32::from_rgba_unmultiplied(hue.r(), hue.g(), hue.b(), 170);
+        painter.rect(
+            rect,
+            (6.0 * zoom).clamp(2.0, 12.0),
+            fill,
+            Stroke::new((1.2 * zoom).clamp(0.6, 2.5), stroke_color),
+        );
+        if let Some(label) = &c.label {
+            // Title pill tucked into the top-left corner.
+            let corner = wmin + label.size / 2.0 + Vec2::new(4.0, 4.0);
+            draw_label(
+                &painter,
+                canvas,
+                &state.camera,
+                corner,
+                label.size,
+                &label.text,
+                10.5,
+                dark,
+                false,
+            );
+        }
+    }
+
     let edge_color = if dark {
         Color32::from_gray(110).gamma_multiply(0.6)
     } else {
         Color32::from_gray(120).gamma_multiply(0.7)
     };
     let edge_stroke = Stroke::new((1.3 * zoom).clamp(0.4, 3.0), edge_color);
+    // A stronger tint for arrowheads so direction reads at a glance.
+    let arrow_color = if dark {
+        Color32::from_gray(170)
+    } else {
+        Color32::from_gray(90)
+    };
 
     // Edges: quadratic Béziers through each edge's simulated waypoint.
     for edge_id in layout.graph.edge_ids().collect::<Vec<_>>() {
@@ -276,16 +340,26 @@ fn paint(
         let Some(ctrl) = layout.graph.edge_control_point(edge_id) else {
             continue;
         };
+        let a_screen = state.camera.to_screen(canvas, pa);
+        let ctrl_screen = state.camera.to_screen(canvas, ctrl);
+        let b_screen = state.camera.to_screen(canvas, pb);
         painter.add(Shape::from(QuadraticBezierShape::from_points_stroke(
-            [
-                state.camera.to_screen(canvas, pa),
-                state.camera.to_screen(canvas, ctrl),
-                state.camera.to_screen(canvas, pb),
-            ],
+            [a_screen, ctrl_screen, b_screen],
             false,
             Color32::TRANSPARENT,
             edge_stroke,
         )));
+        if edge.directed {
+            // The curve's tangent at `b` points from the control point to `b`.
+            draw_arrowhead(
+                &painter,
+                ctrl_screen,
+                b_screen,
+                nb.radius * zoom,
+                zoom,
+                arrow_color,
+            );
+        }
         if let Some(label) = &edge.label {
             draw_label(
                 &painter,
@@ -521,6 +595,54 @@ fn hit_test(layout: &Layout, p: Vec2, slack: f32) -> Option<NodeId> {
         }
     }
     best.map(|(id, _)| id)
+}
+
+/// Nesting depth of a container (0 = top level), for paint order and tint.
+fn container_depth(layout: &Layout, id: ContainerId) -> u32 {
+    let mut depth = 0;
+    let mut cur = layout.graph.container(id).and_then(Container::parent);
+    let mut guard = 0;
+    while let Some(parent) = cur {
+        depth += 1;
+        cur = layout.graph.container(parent).and_then(Container::parent);
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    depth
+}
+
+/// Draw a small filled triangle at the `b` end of a directed edge, pointing
+/// along the curve's tangent (from the control point `ctrl` toward `tip`) and
+/// tucked just outside `b`'s disc so it isn't hidden under the node.
+fn draw_arrowhead(
+    painter: &egui::Painter,
+    ctrl: Pos2,
+    tip: Pos2,
+    node_radius_px: f32,
+    zoom: f32,
+    color: Color32,
+) {
+    let along = tip - ctrl;
+    let len = along.length();
+    if len < 1e-3 {
+        return;
+    }
+    let dir = along / len;
+    let size = (7.0 * zoom).clamp(3.5, 12.0);
+    // Skip arrows on edges too short to seat one without overrunning the source.
+    if len < node_radius_px + size + 2.0 {
+        return;
+    }
+    let point = tip - dir * (node_radius_px + 1.0);
+    let base = point - dir * size;
+    let normal = egui::vec2(-dir.y, dir.x) * (size * 0.55);
+    painter.add(Shape::convex_polygon(
+        vec![point, base + normal, base - normal],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 /// A label: pill background + text, drawn only when it would be legible.

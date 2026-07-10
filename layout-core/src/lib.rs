@@ -23,6 +23,12 @@
 //!   each other's way, live. It's the dominant cost on fully labeled large
 //!   graphs, so [`LayoutParams::simulate_labels`] switches it off wholesale
 //!   (do this whenever labels are too small to read at the current zoom).
+//! - **Nested containers**: group nodes (and other containers) into
+//!   [`Container`]s whose boxes are derived from their members; cohesion keeps
+//!   members clustered and sibling boxes push apart.
+//! - **Directed edges & flow**: mark an [`Edge`] `directed` and set a global
+//!   [`LayoutParams::flow`] direction (N/S/E/W) to bias each directed edge's
+//!   target downstream; directed and undirected edges mix freely.
 //! - **Optional parallelism**: the `parallel` cargo feature fans the force
 //!   passes out across threads with rayon; the default build has zero
 //!   dependencies.
@@ -52,9 +58,11 @@
 //! ## Persistence (optional `serde` feature)
 //!
 //! The core is dependency-free by default. Enable the `serde` feature and the
-//! whole graph model — [`Vec2`], [`Node`], [`Edge`], [`Label`], [`Graph`], and
-//! [`LayoutParams`] — derives `Serialize`/`Deserialize`, so a laid-out graph
-//! can be saved and reloaded:
+//! whole graph model — [`Vec2`], [`Node`], [`Edge`], [`Label`], [`Container`],
+//! [`Graph`], and [`LayoutParams`] — derives `Serialize`/`Deserialize`, so a
+//! laid-out graph (containers, edge directions, and all) can be saved and
+//! reloaded; graphs saved before these fields existed still load, via
+//! `#[serde(default)]`:
 //!
 //! ```toml
 //! layout-core = { version = "0.1", features = ["serde"] }
@@ -71,6 +79,6 @@ pub mod layout;
 pub mod math;
 pub mod quadtree;
 
-pub use graph::{Edge, EdgeId, Graph, Label, Node, NodeId};
+pub use graph::{Container, ContainerId, Direction, Edge, EdgeId, Graph, Label, Node, NodeId};
 pub use layout::{Budget, Layout, LayoutParams, StepStats};
 pub use math::Vec2;

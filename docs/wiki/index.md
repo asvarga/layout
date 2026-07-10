@@ -23,3 +23,5 @@ nix/           # Nix dev shell, loaded by direnv (.envrc)
   graphs with per-round fairness.
 - **[Edges & labels](edges-and-labels.md)** — how edges and labels avoid
   obscuring (and being obscured by) content.
+- **[Clusters & flow](clusters-and-flow.md)** — nested containers that group
+  nodes, and directed edges that flow in a chosen compass direction.
