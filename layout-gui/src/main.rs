@@ -13,7 +13,7 @@ mod camera;
 mod demo;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -81,6 +81,7 @@ impl Default for App {
                 camera: Camera::default(),
                 drag: Drag::None,
                 hovered: None,
+                selected: HashSet::new(),
             },
             budget_ms: 4.0,
             full_round: false,
@@ -172,6 +173,8 @@ impl App {
         let demo = demo::generate(&mut self.layout, self.demo_size, self.seed, measure);
         self.clusters = demo.clusters.into_iter().collect();
         self.remeasure_labels();
+        // The old selection referred to nodes that no longer exist.
+        self.canvas.selected.clear();
     }
 
     // A linear run of UI sections; splitting it would only add indirection.
@@ -284,11 +287,17 @@ impl App {
             ui.label("rounds");
             ui.label(format!("{}", self.last_stats.rounds));
             ui.end_row();
+            ui.label("selected");
+            ui.label(format!("{}", self.canvas.selected.len()));
+            ui.end_row();
         });
         ui.separator();
 
         ui.label(egui::RichText::new("How to drive it").strong());
         ui.label("• drag a node to move it");
+        ui.label("• click a node to select; shift-click to add / remove");
+        ui.label("• shift-drag the background to box-select");
+        ui.label("• drag a selected node to move the whole selection");
         ui.label("• double-click a node to lock / unlock it");
         ui.label("• drag the background to pan");
         ui.label("• scroll or pinch to zoom");
