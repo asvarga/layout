@@ -298,7 +298,9 @@ impl App {
         ui.label("• click a node to select; shift-click to add / remove");
         ui.label("• shift-drag the background to box-select");
         ui.label("• drag a selected node to move the whole selection");
+        ui.label("• drag the selection box to move the whole group");
         ui.label("• double-click a node to lock / unlock it");
+        ui.label("• double-click the selection box to lock / unlock the group");
         ui.label("• drag the background to pan");
         ui.label("• scroll or pinch to zoom");
     }

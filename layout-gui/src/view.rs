@@ -6,6 +6,8 @@
 //! - click a node to select it, shift-click to add/remove; click empty space
 //!   to clear the selection
 //! - shift-drag empty space to rubber-band select every node in the rectangle
+//! - a multi-node selection keeps a persistent box around it: drag inside the
+//!   box to move the whole group, double-click it to lock/unlock the group
 //! - double-click a node to lock/unlock it (locked nodes never move; shown
 //!   with an accent ring)
 //! - drag empty space to pan, scroll/pinch to zoom (anchored at the pointer)
@@ -86,10 +88,14 @@ pub fn show(
     let (canvas, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     handle_input(ui, &response, canvas, layout, state);
     paint(ui, canvas, layout, state, colors);
+    paint_selection_box(ui, canvas, layout, state);
     paint_marquee(ui, &response, canvas, state);
     hover_tooltip(&response, layout, state);
 }
 
+// A linear dispatch over this frame's pointer events; splitting it would only
+// scatter the interaction logic without making it any clearer.
+#[allow(clippy::too_many_lines)]
 fn handle_input(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -102,6 +108,25 @@ fn handle_input(
         .map(|p| state.camera.to_world(canvas, p));
     state.hovered = pointer_world.and_then(|p| hit_test(layout, p, 4.0 / state.camera.zoom));
     let shift = ui.input(|i| i.modifiers.shift);
+
+    // The persistent box around a multi-node selection is a handle: a background
+    // press inside it drags the group, a double-click inside it locks the group,
+    // and a single click inside it leaves the selection intact. Snapshot the
+    // world-space bounds now, before we borrow `layout` mutably below, into a
+    // cheap "is this screen point inside the box?" predicate.
+    let sel_bounds = selection_bounds(layout, &state.selected);
+    let camera = state.camera;
+    let in_selection_box = move |screen: Pos2| {
+        sel_bounds.is_some_and(|(min, max)| {
+            let w = camera.to_world(canvas, screen);
+            w.x >= min.x && w.x <= max.x && w.y >= min.y && w.y <= max.y
+        })
+    };
+    let pressed_in_box = || {
+        response
+            .interact_pointer_pos()
+            .is_some_and(in_selection_box)
+    };
 
     if response.drag_started() {
         state.drag = match state.hovered {
@@ -121,6 +146,11 @@ fn handle_input(
                     .interact_pointer_pos()
                     .unwrap_or_else(|| canvas.center()),
             },
+            // A background press inside the selection box grabs the whole group.
+            None if pressed_in_box() => {
+                layout.set_interacting(true);
+                Drag::Group
+            }
             None => Drag::Pan,
         };
     }
@@ -167,8 +197,11 @@ fn handle_input(
                     state.selected.insert(id);
                 }
             }
-            // Clicking empty space clears the selection (unless extending it).
-            None if !shift => state.selected.clear(),
+            // Clicking empty space clears the selection (unless extending it) —
+            // but a click inside the selection box keeps it, so the box reads as
+            // a solid handle and survives the first click of a lock-all
+            // double-click.
+            None if !shift && !pressed_in_box() => state.selected.clear(),
             None => {}
         }
     }
@@ -178,6 +211,12 @@ fn handle_input(
                 node.locked = !node.locked;
             }
             // A brief simmer so the neighborhood adjusts to the new pin.
+            layout.set_interacting(true);
+            layout.set_interacting(false);
+        } else if pressed_in_box() {
+            // Double-clicking the selection box locks the whole group (or
+            // releases it if it's already all locked).
+            toggle_lock_all(layout, &state.selected);
             layout.set_interacting(true);
             layout.set_interacting(false);
         }
@@ -373,6 +412,49 @@ fn select_within(
     }
 }
 
+/// Padding, in world units, between the selection box and the nodes it hugs, so
+/// the box sits clear of their discs and selection rings.
+const SELECTION_BOX_PAD: f32 = 12.0;
+
+/// World-space bounding box hugging the current multi-node selection, padded to
+/// sit just outside the nodes. `None` for a selection of fewer than two nodes,
+/// where a box would add nothing over each node's own ring, drag, and
+/// double-click.
+fn selection_bounds(layout: &Layout, selected: &HashSet<NodeId>) -> Option<(Vec2, Vec2)> {
+    if selected.len() < 2 {
+        return None;
+    }
+    let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+    let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut found = false;
+    for &id in selected {
+        if let Some(node) = layout.graph.node(id) {
+            let r = Vec2::new(node.radius, node.radius);
+            min = min.min_components(node.pos - r);
+            max = max.max_components(node.pos + r);
+            found = true;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let pad = Vec2::new(SELECTION_BOX_PAD, SELECTION_BOX_PAD);
+    Some((min - pad, max + pad))
+}
+
+/// Toggle the lock on an entire selection: release every node if they're all
+/// already locked, otherwise lock them all.
+fn toggle_lock_all(layout: &mut Layout, selected: &HashSet<NodeId>) {
+    let all_locked = selected
+        .iter()
+        .all(|&id| layout.graph.node(id).is_some_and(|n| n.locked));
+    for &id in selected {
+        if let Some(node) = layout.graph.node_mut(id) {
+            node.locked = !all_locked;
+        }
+    }
+}
+
 /// While a rubber-band drag is active, draw the selection rectangle.
 fn paint_marquee(ui: &egui::Ui, response: &egui::Response, canvas: Rect, state: &CanvasState) {
     let Drag::Select { origin } = state.drag else {
@@ -391,6 +473,30 @@ fn paint_marquee(ui: &egui::Ui, response: &egui::Response, canvas: Rect, state: 
     // the `1.0_f32` already used elsewhere in this file).
     painter.rect_filled(rect, 2.0, fill);
     painter.rect_stroke(rect, 2.0, Stroke::new(1.5_f32, accent));
+}
+
+/// Draw the persistent box around a multi-node selection: a subtle handle the
+/// user can drag (to move the group) or double-click (to lock the group). It
+/// tracks the nodes, since the bounds are recomputed from their live positions
+/// every frame. Suppressed while a fresh rubber-band is drawing its own
+/// rectangle over the old selection.
+fn paint_selection_box(ui: &egui::Ui, canvas: Rect, layout: &Layout, state: &CanvasState) {
+    if matches!(state.drag, Drag::Select { .. }) {
+        return;
+    }
+    let Some((min, max)) = selection_bounds(layout, &state.selected) else {
+        return;
+    };
+    let dark = ui.visuals().dark_mode;
+    let accent = selection_color(dark);
+    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22);
+    let painter = ui.painter_at(canvas);
+    let rect = Rect::from_two_pos(
+        state.camera.to_screen(canvas, min),
+        state.camera.to_screen(canvas, max),
+    );
+    painter.rect_filled(rect, 3.0, fill);
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.5_f32, accent.gamma_multiply(0.85)));
 }
 
 /// Accent used for selected nodes and the rubber-band rectangle.
@@ -454,4 +560,59 @@ fn draw_label(
         FontId::proportional(base_font * camera.zoom),
         fg,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{selection_bounds, toggle_lock_all, SELECTION_BOX_PAD};
+    use layout_core::{Layout, Node, NodeId, Vec2};
+    use std::collections::HashSet;
+
+    fn selection(ids: &[NodeId]) -> HashSet<NodeId> {
+        ids.iter().copied().collect()
+    }
+
+    /// The box is a multi-node affordance: fewer than two nodes get none.
+    #[test]
+    fn selection_bounds_needs_two_nodes() {
+        let mut layout = Layout::new();
+        let a = layout.graph.add_node(Node::new(Vec2::new(0.0, 0.0)));
+        assert!(selection_bounds(&layout, &HashSet::new()).is_none());
+        assert!(selection_bounds(&layout, &selection(&[a])).is_none());
+    }
+
+    /// With two nodes the box spans their discs, padded on every side.
+    #[test]
+    fn selection_bounds_hugs_nodes_with_padding() {
+        let mut layout = Layout::new();
+        // `Node::new` gives radius 8.
+        let a = layout.graph.add_node(Node::new(Vec2::new(0.0, 0.0)));
+        let b = layout.graph.add_node(Node::new(Vec2::new(100.0, 40.0)));
+        let (min, max) =
+            selection_bounds(&layout, &selection(&[a, b])).expect("two nodes => a box");
+        let edge = 8.0 + SELECTION_BOX_PAD; // radius + padding
+        assert_eq!(min, Vec2::new(-edge, -edge));
+        assert_eq!(max, Vec2::new(100.0 + edge, 40.0 + edge));
+    }
+
+    /// Double-clicking the box toggles the whole group: any-unlocked locks them
+    /// all; all-locked releases them all.
+    #[test]
+    fn toggle_lock_all_locks_then_unlocks() {
+        let mut layout = Layout::new();
+        let a = layout.graph.add_node(Node::new(Vec2::new(0.0, 0.0)));
+        let b = layout.graph.add_node(Node::new(Vec2::new(10.0, 0.0)));
+        let sel = selection(&[a, b]);
+
+        // One already locked, one not => lock all.
+        layout.graph.node_mut(b).unwrap().locked = true;
+        toggle_lock_all(&mut layout, &sel);
+        assert!(layout.graph.node(a).unwrap().locked);
+        assert!(layout.graph.node(b).unwrap().locked);
+
+        // All locked => release all.
+        toggle_lock_all(&mut layout, &sel);
+        assert!(!layout.graph.node(a).unwrap().locked);
+        assert!(!layout.graph.node(b).unwrap().locked);
+    }
 }
