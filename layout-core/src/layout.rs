@@ -48,7 +48,21 @@
 //! preferred offset; overlap forces push them off other labels, nodes, and
 //! edge waypoints (cf. Yifan Hu, "Visualizing Graphs with Node and Edge
 //! Labels", 2009). Locked nodes keep their labels live — occlusion avoidance
-//! never sleeps while the layout is awake.
+//! never sleeps while the layout is awake. Label physics dominates the
+//! per-round cost on a fully labeled large graph, so it can be switched off
+//! wholesale via [`LayoutParams::simulate_labels`] — frontends should clear
+//! it whenever labels are too small to read at the current zoom, and call
+//! [`Layout::wake`] on re-enabling so labels frozen mid-overlap resolve.
+//!
+//! # Parallelism (optional)
+//!
+//! With the `parallel` cargo feature, the force passes fan out across threads
+//! via rayon: forces for a range of elements are computed concurrently against
+//! the immutable start-of-range state, then applied. That turns the sweep from
+//! Gauss–Seidel (serial builds: each element sees earlier elements' fresh
+//! positions through its springs) into Jacobi within a range — a difference
+//! the annealed integrator absorbs the same way it absorbs the one-round-stale
+//! quadtree snapshot. The default build stays dependency-free.
 
 use std::time::{Duration, Instant};
 
@@ -97,6 +111,13 @@ pub struct LayoutParams {
     pub label_gap: f32,
     /// How far a label may stray from its preferred offset.
     pub label_max_offset: f32,
+    /// Master switch for label physics (tether + occlusion avoidance).
+    /// Roughly two thirds of the per-round cost on a fully labeled large
+    /// graph, and pure waste while labels are too small to read — frontends
+    /// should clear this when labels aren't legible at the current zoom.
+    /// After re-enabling, call [`Layout::wake`] so labels that froze
+    /// mid-overlap resolve.
+    pub simulate_labels: bool,
     /// Per-round decay of alpha toward its target (0..1).
     pub alpha_decay: f32,
     /// Below this alpha the simulation is considered settled and sleeps.
@@ -124,6 +145,7 @@ impl Default for LayoutParams {
             label_repulsion: 0.2,
             label_gap: 5.0,
             label_max_offset: 80.0,
+            simulate_labels: true,
             alpha_decay: 0.02,
             alpha_min: 0.005,
         }
@@ -184,6 +206,23 @@ struct LabelField {
     max_reach: f32,
 }
 
+/// Forces for one node slot, handed from the read-only compute pass to the
+/// mutating apply pass (the split that lets computes run in parallel).
+struct NodeUpdate {
+    /// Net force on the disc; `None` for a locked node.
+    force: Option<Vec2>,
+    /// Net force on the node's label, when label physics is on.
+    label_force: Option<Vec2>,
+}
+
+/// Forces for one edge slot (see [`NodeUpdate`]).
+struct EdgeUpdate {
+    /// Net force on the waypoint.
+    force: Vec2,
+    /// Net force on the edge's label, when label physics is on.
+    label_force: Option<Vec2>,
+}
+
 /// The engine: owns the graph, the parameters, and all simulation state.
 pub struct Layout {
     pub graph: Graph,
@@ -197,8 +236,18 @@ pub struct Layout {
     labels: LabelField,
 }
 
-/// Elements per chunk between budget checks.
-const CHUNK: usize = 256;
+/// Elements per chunk between budget checks. Larger when the force passes run
+/// in parallel, so each fan-out has enough work to amortize the dispatch.
+const CHUNK: usize = if cfg!(feature = "parallel") {
+    1024
+} else {
+    256
+};
+
+/// Minimum elements per rayon task: below this, splitting further costs more
+/// in scheduling than it buys in parallelism.
+#[cfg(feature = "parallel")]
+const PAR_MIN_LEN: usize = 32;
 
 impl Default for Layout {
     fn default() -> Self {
@@ -248,6 +297,14 @@ impl Layout {
     /// (adding/removing nodes or edges) or big parameter changes.
     pub fn reheat(&mut self) {
         self.alpha = 1.0;
+    }
+
+    /// Gently re-anneal: raise alpha to at least `alpha` (clamped to 0..=1)
+    /// without the full blast of [`Self::reheat`]. Use for small disturbances
+    /// — e.g. re-enabling [`LayoutParams::simulate_labels`] so labels that
+    /// froze mid-overlap can resolve without upheaving the whole layout.
+    pub fn wake(&mut self, alpha: f32) {
+        self.alpha = self.alpha.max(alpha.clamp(0.0, 1.0));
     }
 
     /// Keep the simulation warm while the user interacts (e.g. drags a
@@ -339,9 +396,7 @@ impl Layout {
                         continue;
                     }
                     let stop = end.min(self.cursor + (max - consumed));
-                    for i in self.cursor..stop {
-                        self.update_node_slot(i);
-                    }
+                    self.update_node_range(self.cursor..stop);
                     consumed += stop - self.cursor;
                     self.cursor = stop;
                     // Transition eagerly so round accounting is exact even
@@ -367,9 +422,7 @@ impl Layout {
                         continue;
                     }
                     let stop = end.min(self.cursor + (max - consumed));
-                    for j in self.cursor..stop {
-                        self.update_edge_slot(j);
-                    }
+                    self.update_edge_range(self.cursor..stop);
                     consumed += stop - self.cursor;
                     self.cursor = stop;
                     if self.cursor >= end {
@@ -411,6 +464,24 @@ impl Layout {
             }
         }
         self.node_tree = QuadTree::build(bodies);
+
+        // The label field only exists to push labels around: skip building it
+        // (edge waypoints included) when label physics is off or the graph has
+        // no labels at all.
+        let any_labels = (0..self.graph.node_slot_count())
+            .filter_map(|i| self.graph.node_at_slot(i))
+            .any(|n| n.label.is_some())
+            || (0..self.graph.edge_slot_count())
+                .filter_map(|j| self.graph.edge_at_slot(j))
+                .any(|e| e.label.is_some());
+        if !(self.params.simulate_labels && any_labels) {
+            self.labels = LabelField {
+                tree: QuadTree::default(),
+                infos: Vec::new(),
+                max_reach: 0.0,
+            };
+            return;
+        }
 
         let mut infos = Vec::new();
         let mut label_bodies = Vec::new();
@@ -471,15 +542,66 @@ impl Layout {
         };
     }
 
-    fn update_node_slot(&mut self, slot: usize) {
-        let Some(node) = self.graph.node_at_slot(slot) else {
-            return;
-        };
+    /// Update a contiguous range of node slots.
+    ///
+    /// Serial builds sweep in order; with the `parallel` feature the forces
+    /// for the whole range are computed concurrently from start-of-range
+    /// state, then applied (see the module docs on Jacobi vs Gauss–Seidel).
+    fn update_node_range(&mut self, range: std::ops::Range<usize>) {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            let this: &Self = self;
+            let updates: Vec<(usize, NodeUpdate)> = range
+                .into_par_iter()
+                .with_min_len(PAR_MIN_LEN)
+                .filter_map(|i| this.compute_node_update(i).map(|u| (i, u)))
+                .collect();
+            for (i, update) in &updates {
+                self.apply_node_update(*i, update);
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        for i in range {
+            if let Some(update) = self.compute_node_update(i) {
+                self.apply_node_update(i, &update);
+            }
+        }
+    }
+
+    /// Update a contiguous range of edge slots (same scheme as
+    /// [`Self::update_node_range`]).
+    fn update_edge_range(&mut self, range: std::ops::Range<usize>) {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            let this: &Self = self;
+            let updates: Vec<(usize, EdgeUpdate)> = range
+                .into_par_iter()
+                .with_min_len(PAR_MIN_LEN)
+                .filter_map(|j| this.compute_edge_update(j).map(|u| (j, u)))
+                .collect();
+            for (j, update) in &updates {
+                self.apply_edge_update(*j, update);
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        for j in range {
+            if let Some(update) = self.compute_edge_update(j) {
+                self.apply_edge_update(j, &update);
+            }
+        }
+    }
+
+    /// The read-only half of a node update: every force, no mutation.
+    fn compute_node_update(&self, slot: usize) -> Option<NodeUpdate> {
+        let node = self.graph.node_at_slot(slot)?;
         let (pos, radius, mass, locked) = (node.pos, node.radius, node.mass(), node.locked);
-        let alpha = self.alpha;
         let params = &self.params;
 
-        if !locked {
+        let force = if locked {
+            None
+        } else {
             let mut force = Vec2::ZERO;
 
             // Repulsion (+ exact short-range separation) via Barnes–Hut.
@@ -545,46 +667,60 @@ impl Layout {
                 let fade = (dist / params.ideal_edge_length).min(1.0);
                 force += to_center / dist * (params.gravity * mass * fade);
             }
+            Some(force)
+        };
 
-            let node = self.graph.node_at_slot_mut(slot).unwrap();
-            node.vel = ((node.vel + force * (alpha / mass)) * params.damping)
-                .clamped_length(params.max_speed);
+        // The label simulates even when its node is locked.
+        let label_force = if params.simulate_labels {
+            node.label.as_ref().map(|label| {
+                let preferred = Vec2::new(radius + params.label_gap + label.size.x / 2.0, 0.0);
+                self.label_force(
+                    pos,
+                    label,
+                    preferred,
+                    LabelOwner::NodeLabel(slot as u32),
+                    &[slot],
+                )
+            })
+        } else {
+            None
+        };
+
+        Some(NodeUpdate { force, label_force })
+    }
+
+    /// The mutating half of a node update: integrate the forces.
+    fn apply_node_update(&mut self, slot: usize, update: &NodeUpdate) {
+        let (alpha, rounds) = (self.alpha, self.rounds);
+        let Some(node) = self.graph.node_at_slot_mut(slot) else {
+            return;
+        };
+        if let Some(force) = update.force {
+            let mass = node.mass();
+            node.vel = ((node.vel + force * (alpha / mass)) * self.params.damping)
+                .clamped_length(self.params.max_speed);
             node.pos += node.vel;
             if !node.pos.is_finite() {
-                node.pos = jitter_dir(slot as u64, self.rounds) * 10.0;
+                node.pos = jitter_dir(slot as u64, rounds) * 10.0;
                 node.vel = Vec2::ZERO;
             }
         }
-
-        // The label simulates even when its node is locked.
-        let node = self.graph.node_at_slot(slot).unwrap();
-        if let Some(label) = &node.label {
-            let anchor = node.pos;
-            let preferred = Vec2::new(radius + self.params.label_gap + label.size.x / 2.0, 0.0);
-            let force = self.label_force(
-                anchor,
-                label,
-                preferred,
-                LabelOwner::NodeLabel(slot as u32),
-                &[slot],
-            );
-            let node = self.graph.node_at_slot_mut(slot).unwrap();
-            let label = node.label.as_mut().unwrap();
-            Self::integrate_label(label, preferred, force, alpha, &self.params);
+        if let Some(force) = update.label_force {
+            let radius = node.radius;
+            if let Some(label) = node.label.as_mut() {
+                let preferred = Vec2::new(radius + self.params.label_gap + label.size.x / 2.0, 0.0);
+                Self::integrate_label(label, preferred, force, alpha, &self.params);
+            }
         }
     }
 
-    fn update_edge_slot(&mut self, slot: usize) {
-        let Some(edge) = self.graph.edge_at_slot(slot) else {
-            return;
-        };
+    /// The read-only half of an edge update: every force, no mutation.
+    fn compute_edge_update(&self, slot: usize) -> Option<EdgeUpdate> {
+        let edge = self.graph.edge_at_slot(slot)?;
         let (a, b, lane) = (edge.a, edge.b, edge.parallel_lane());
         let waypoint = edge.waypoint;
-        let (Some(na), Some(nb)) = (self.graph.node(a), self.graph.node(b)) else {
-            return;
-        };
+        let (na, nb) = (self.graph.node(a)?, self.graph.node(b)?);
         let (pa, pb, ra) = (na.pos, nb.pos, na.radius);
-        let alpha = self.alpha;
         let params = &self.params;
 
         // Resting position: the midpoint, offset sideways into this edge's
@@ -620,37 +756,54 @@ impl Layout {
             }
         });
 
+        // Edge label: tethered just off the curve's midpoint, on the side the
+        // waypoint currently bulges (or above, for a straight edge).
+        let label_force = if params.simulate_labels {
+            edge.label.as_ref().map(|label| {
+                let (axis, side) = edge_label_side(pa, pb, waypoint);
+                let preferred = axis * side * (label.size.y / 2.0 + params.label_gap + 2.0);
+                self.label_force(
+                    waypoint,
+                    label,
+                    preferred,
+                    LabelOwner::EdgeLabel(slot as u32),
+                    &[a.index() as usize, b.index() as usize],
+                )
+            })
+        } else {
+            None
+        };
+
+        Some(EdgeUpdate { force, label_force })
+    }
+
+    /// The mutating half of an edge update: integrate the forces.
+    fn apply_edge_update(&mut self, slot: usize, update: &EdgeUpdate) {
+        let alpha = self.alpha;
+        let Some(edge) = self.graph.edge_at_slot(slot) else {
+            return;
+        };
+        let (a, b) = (edge.a, edge.b);
+        let (Some(na), Some(nb)) = (self.graph.node(a), self.graph.node(b)) else {
+            return;
+        };
+        let (pa, pb) = (na.pos, nb.pos);
+
         let edge = self.graph.edge_at_slot_mut(slot).unwrap();
-        edge.waypoint_vel =
-            ((edge.waypoint_vel + force * alpha) * params.damping).clamped_length(params.max_speed);
+        edge.waypoint_vel = ((edge.waypoint_vel + update.force * alpha) * self.params.damping)
+            .clamped_length(self.params.max_speed);
         edge.waypoint += edge.waypoint_vel;
         if !edge.waypoint.is_finite() {
             edge.waypoint = (pa + pb) / 2.0;
             edge.waypoint_vel = Vec2::ZERO;
         }
 
-        // Edge label: tethered just off the curve's midpoint, on the side the
-        // waypoint currently bulges (or above, for a straight edge).
-        let edge = self.graph.edge_at_slot(slot).unwrap();
-        if let Some(label) = &edge.label {
-            let anchor = edge.waypoint;
-            let axis = (pb - pa).normalized_or_zero().perp();
-            let side = if axis.dot(anchor - (pa + pb) / 2.0) >= 0.0 {
-                1.0
-            } else {
-                -1.0
-            };
-            let preferred = axis * side * (label.size.y / 2.0 + self.params.label_gap + 2.0);
-            let force = self.label_force(
-                anchor,
-                label,
-                preferred,
-                LabelOwner::EdgeLabel(slot as u32),
-                &[a.index() as usize, b.index() as usize],
-            );
-            let edge = self.graph.edge_at_slot_mut(slot).unwrap();
-            let label = edge.label.as_mut().unwrap();
-            Self::integrate_label(label, preferred, force, alpha, &self.params);
+        if let Some(force) = update.label_force {
+            let (axis, side) = edge_label_side(pa, pb, edge.waypoint);
+            if let Some(label) = edge.label.as_mut() {
+                let preferred = axis * side * (label.size.y / 2.0 + self.params.label_gap + 2.0);
+                Self::integrate_label(label, preferred, force, alpha, &self.params);
+            }
         }
     }
 
@@ -716,6 +869,19 @@ impl Layout {
             label.vel = Vec2::ZERO;
         }
     }
+}
+
+/// Which side of edge `a→b` its label should sit on: the edge's perpendicular
+/// axis, and the sign of the side the waypoint currently bulges toward
+/// (positive for a straight edge).
+fn edge_label_side(pa: Vec2, pb: Vec2, waypoint: Vec2) -> (Vec2, f32) {
+    let axis = (pb - pa).normalized_or_zero().perp();
+    let side = if axis.dot(waypoint - (pa + pb) / 2.0) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    (axis, side)
 }
 
 /// Overlap resolution between two axis-aligned rectangles (with `pad` slack):
@@ -947,6 +1113,72 @@ mod tests {
             overlap_x <= 1.0 || overlap_y <= 1.0,
             "labels still overlap: {ca:?} vs {cb:?}"
         );
+    }
+
+    /// With `simulate_labels` off, labels are inert — and once re-enabled
+    /// (plus a gentle wake), overlap resolution picks up where it left off.
+    #[test]
+    fn label_physics_can_be_gated_off_and_resumed() {
+        let mut layout = Layout::new();
+        let size = Vec2::new(40.0, 12.0);
+        let a = layout
+            .graph
+            .add_node(Node::new(Vec2::new(0.0, -2.0)).with_label(Label::new("alpha", size)));
+        let b = layout
+            .graph
+            .add_node(Node::new(Vec2::new(0.0, 2.0)).with_label(Label::new("beta", size)));
+        layout.graph.node_mut(a).unwrap().locked = true;
+        layout.graph.node_mut(b).unwrap().locked = true;
+
+        layout.params.simulate_labels = false;
+        settle(&mut layout, 500);
+        for id in [a, b] {
+            let offset = layout
+                .graph
+                .node(id)
+                .unwrap()
+                .label
+                .as_ref()
+                .unwrap()
+                .offset;
+            assert_eq!(offset, Vec2::ZERO, "gated-off label moved: {offset:?}");
+        }
+
+        layout.params.simulate_labels = true;
+        layout.wake(0.3);
+        assert!(!layout.is_settled(), "wake must re-arm the simulation");
+        settle(&mut layout, 1000);
+
+        let center = |layout: &Layout, id| {
+            let n = layout.graph.node(id).unwrap();
+            n.pos + n.label.as_ref().unwrap().offset
+        };
+        let (ca, cb) = (center(&layout, a), center(&layout, b));
+        let overlap_x = size.x - (ca.x - cb.x).abs();
+        let overlap_y = size.y - (ca.y - cb.y).abs();
+        assert!(
+            overlap_x <= 1.0 || overlap_y <= 1.0,
+            "labels still overlap after re-enabling: {ca:?} vs {cb:?}"
+        );
+    }
+
+    #[test]
+    fn wake_reanneals_without_full_reheat() {
+        let mut layout = Layout::new();
+        let a = layout.graph.add_node(Node::new(Vec2::new(-5.0, 0.0)));
+        let b = layout.graph.add_node(Node::new(Vec2::new(5.0, 0.0)));
+        layout.graph.add_edge(a, b);
+        settle(&mut layout, 2000);
+        assert!(layout.is_settled());
+
+        layout.wake(0.2);
+        assert!(!layout.is_settled());
+        assert!(
+            layout.alpha() >= 0.19 && layout.alpha() < 1.0,
+            "wake should simmer, not reheat: alpha = {}",
+            layout.alpha()
+        );
+        assert!(layout.step(Budget::FullRound).updated > 0);
     }
 
     #[test]

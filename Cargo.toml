@@ -21,6 +21,10 @@ eframe = "0.29"
 serde = "1.0"
 # Small, fast PRNG for the demo-graph generator (no OS entropy needed).
 fastrand = "2"
+# Data parallelism for the engine's force passes; only pulled in via
+# layout-core's optional `parallel` feature (the default core stays
+# dependency-free).
+rayon = "1"
 
 [workspace.lints.clippy]
 pedantic = "warn"

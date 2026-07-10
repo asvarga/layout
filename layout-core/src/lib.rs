@@ -20,7 +20,12 @@
 //!   out into lanes.
 //! - **Label placement**: labels are rectangles tethered to their owner and
 //!   repelled by nodes, other labels, and edge midpoints — they slide out of
-//!   each other's way, live.
+//!   each other's way, live. It's the dominant cost on fully labeled large
+//!   graphs, so [`LayoutParams::simulate_labels`] switches it off wholesale
+//!   (do this whenever labels are too small to read at the current zoom).
+//! - **Optional parallelism**: the `parallel` cargo feature fans the force
+//!   passes out across threads with rayon; the default build has zero
+//!   dependencies.
 //! - **Locking**: set [`Node::locked`] and the engine will never move that
 //!   node (it still repels its neighbors, and its label stays live).
 //!

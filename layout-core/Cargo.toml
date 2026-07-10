@@ -5,6 +5,12 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+rayon = { workspace = true, optional = true }
+
+[features]
+# Fan the per-round force passes out across threads with rayon. Off by
+# default so the core stays dependency-free (and wasm-friendly).
+parallel = ["dep:rayon"]
 
 [lints]
 workspace = true

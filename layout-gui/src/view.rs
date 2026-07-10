@@ -17,6 +17,10 @@ use std::collections::HashMap;
 
 use crate::camera::Camera;
 
+/// Labels shorter than this on screen are not drawn (and not worth
+/// simulating: the app gates the engine's label physics on the same bar).
+pub const MIN_LABEL_PX: f32 = 8.0;
+
 /// What the pointer is currently dragging.
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum Drag {
@@ -300,7 +304,7 @@ fn draw_label(
     subtle: bool,
 ) {
     let px_height = world_size.y * camera.zoom;
-    if px_height < 8.0 {
+    if px_height < MIN_LABEL_PX {
         return; // Would be unreadable; declutter instead.
     }
     let center = camera.to_screen(canvas, world_center);

@@ -31,6 +31,10 @@ jobs:
         run: cargo clippy --workspace --all-targets
       - name: Test
         run: cargo test --workspace
+      # The workspace build unifies features (the GUI turns on the engine's
+      # `parallel`), so test the engine's dependency-free default on its own.
+      - name: Test (core, default features)
+        run: cargo test -p layout-core
 
   # Keep the nix dev shell green: check the flake and make sure the shell
   # evaluates and builds.

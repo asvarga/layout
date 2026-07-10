@@ -9,7 +9,9 @@ name = "layout-gui"
 path = "src/main.rs"
 
 [dependencies]
-layout-core = { workspace = true }
+# `parallel` fans the engine's force passes across cores — the desktop app
+# wants the speed; the engine's default build stays dependency-free.
+layout-core = { workspace = true, features = ["parallel"] }
 # `persistence` gives us eframe's storage layer (a RON file in the OS data dir),
 # so the view state survives a quit or a hot-reload restart.
 eframe = { workspace = true, features = ["persistence"] }

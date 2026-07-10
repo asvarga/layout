@@ -46,6 +46,9 @@ struct App {
     rebuild: bool,
     /// Fit the camera to the graph on the next frame (needs canvas size).
     fit_view: bool,
+    /// Tallest label rect in the graph (world units); 0 when unlabeled.
+    /// Decides, with the zoom, whether label physics is worth running.
+    max_label_height: f32,
     frames: FrameClock,
     last_stats: layout_core::StepStats,
 }
@@ -76,6 +79,7 @@ impl Default for App {
             seed: 42,
             rebuild: true,
             fit_view: true,
+            max_label_height: 0.0,
             frames: FrameClock::default(),
             last_stats: layout_core::StepStats::default(),
         }
@@ -128,6 +132,17 @@ impl App {
         };
         let demo = demo::generate(&mut self.layout, self.demo_size, self.seed, measure);
         self.clusters = demo.clusters.into_iter().collect();
+
+        let graph = &self.layout.graph;
+        self.max_label_height = graph
+            .node_ids()
+            .filter_map(|id| Some(graph.node(id)?.label.as_ref()?.size.y))
+            .chain(
+                graph
+                    .edge_ids()
+                    .filter_map(|id| Some(graph.edge(id)?.label.as_ref()?.size.y)),
+            )
+            .fold(0.0, f32::max);
     }
 
     // A linear run of UI sections; splitting it would only add indirection.
@@ -269,6 +284,16 @@ impl eframe::App for App {
             self.rebuild = false;
             self.rebuild_demo(ctx);
         }
+
+        // Label physics is pure cost while labels are too small to draw;
+        // gate it on legibility at the current zoom (the renderer's own bar).
+        // Re-enabling wakes the simulation gently so labels that froze
+        // mid-overlap slide apart.
+        let labels_legible = self.max_label_height * self.canvas.camera.zoom >= view::MIN_LABEL_PX;
+        if labels_legible && !self.layout.params.simulate_labels {
+            self.layout.wake(0.1);
+        }
+        self.layout.params.simulate_labels = labels_legible;
 
         // Advance the physics within this frame's budget, then draw the world
         // as it is now.
