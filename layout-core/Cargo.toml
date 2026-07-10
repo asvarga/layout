@@ -1,0 +1,10 @@
+[package]
+name = "layout-core"
+description = "Physics-based live layout engine: force-directed graph layout with Barnes-Hut repulsion, budgeted incremental stepping, curved edge routing, and occlusion-avoiding labels. Frontend-free; GUIs depend on it."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

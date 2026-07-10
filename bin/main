@@ -31,13 +31,13 @@ if [ "${NO_WATCH:-}" = "1" ] || ! command -v cargo-watch >/dev/null 2>&1; then
   [ "${NO_WATCH:-}" = "1" ] ||
     echo "bin/main: cargo-watch not found — running once without hot reload." >&2
   # shellcheck disable=SC2086
-  exec cargo run $profile -p template-gui -- "$@"
+  exec cargo run $profile -p layout-gui -- "$@"
 fi
 
 # Hot reload: watch the crate sources + manifests and restart the GUI on every
 # change. cargo-watch SIGTERMs the running window, rebuilds, and relaunches it.
 # shellcheck disable=SC2086
 exec cargo watch \
-  -w template-core -w template-gui -w Cargo.toml \
+  -w layout-core -w layout-gui -w Cargo.toml \
   --clear --why \
-  -x "run $profile -p template-gui -- $*"
+  -x "run $profile -p layout-gui -- $*"

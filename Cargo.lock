@@ -1710,6 +1710,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "layout-core"
+version = "0.1.0"
+
+[[package]]
+name = "layout-gui"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "fastrand",
+ "layout-core",
+ "serde",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.186"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2908,19 +2922,6 @@ dependencies = [
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "template-core"
-version = "0.1.0"
-
-[[package]]
-name = "template-gui"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "serde",
- "template-core",
 ]
 
 [[package]]

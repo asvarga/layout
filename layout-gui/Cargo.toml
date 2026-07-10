@@ -1,20 +1,22 @@
 [package]
-name = "template-gui"
-description = "An egui/eframe desktop frontend for the template workspace, built on template-core."
+name = "layout-gui"
+description = "An egui/eframe desktop frontend for the layout engine, built on layout-core."
 edition.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "template-gui"
+name = "layout-gui"
 path = "src/main.rs"
 
 [dependencies]
-template-core = { workspace = true }
+layout-core = { workspace = true }
 # `persistence` gives us eframe's storage layer (a RON file in the OS data dir),
 # so the view state survives a quit or a hot-reload restart.
 eframe = { workspace = true, features = ["persistence"] }
 # For (de)serializing the small persisted-state struct through eframe's storage.
 serde = { workspace = true, features = ["derive"] }
+# Seedable PRNG for the demo-graph generator.
+fastrand = { workspace = true }
 
 [lints]
 workspace = true

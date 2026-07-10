@@ -1,0 +1,326 @@
+//! The desktop frontend for the layout engine: an egui/eframe window with a
+//! live, physics-based graph layout on a pan/zoom canvas and a control panel
+//! for the physics.
+//!
+//! The frame loop is the whole story: each frame we give
+//! [`layout_core::Layout::step`] a slice of the frame budget, then draw
+//! whatever the world looks like now. The engine's budgeted scheduler keeps
+//! frame time flat on big graphs (elements take turns; everyone is updated
+//! once per round), and when the simulation settles we simply stop requesting
+//! repaints — an idle layout costs nothing.
+
+mod camera;
+mod demo;
+mod view;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use layout_core::{Budget, Layout, NodeId, Vec2};
+use serde::{Deserialize, Serialize};
+
+use camera::Camera;
+use view::{CanvasState, Drag};
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 840.0]),
+        ..Default::default()
+    };
+    eframe::run_native("layout", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+struct App {
+    layout: Layout,
+    /// Node → demo cluster, for coloring.
+    clusters: HashMap<NodeId, usize>,
+    canvas: CanvasState,
+    /// Per-frame simulation budget in milliseconds.
+    budget_ms: f32,
+    /// Ignore the budget and run one full round every frame.
+    full_round: bool,
+    demo_size: usize,
+    seed: u64,
+    /// Demo graph is (re)built on the next frame (needs font metrics).
+    rebuild: bool,
+    /// Fit the camera to the graph on the next frame (needs canvas size).
+    fit_view: bool,
+    frames: FrameClock,
+    last_stats: layout_core::StepStats,
+}
+
+/// The slice of app state persisted across runs (camera + knobs; the demo
+/// graph itself is regenerated from the seed).
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Persisted {
+    camera: Camera,
+    budget_ms: f32,
+    demo_size: usize,
+    seed: u64,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            layout: Layout::new(),
+            clusters: HashMap::new(),
+            canvas: CanvasState {
+                camera: Camera::default(),
+                drag: Drag::None,
+                hovered: None,
+            },
+            budget_ms: 4.0,
+            full_round: false,
+            demo_size: 800,
+            seed: 42,
+            rebuild: true,
+            fit_view: true,
+            frames: FrameClock::default(),
+            last_stats: layout_core::StepStats::default(),
+        }
+    }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::default();
+        if let Some(saved) = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Persisted>(s, eframe::APP_KEY))
+        {
+            app.restore(saved);
+        }
+        app
+    }
+
+    fn persisted(&self) -> Persisted {
+        Persisted {
+            camera: self.canvas.camera,
+            budget_ms: self.budget_ms,
+            demo_size: self.demo_size,
+            seed: self.seed,
+        }
+    }
+
+    fn restore(&mut self, saved: Persisted) {
+        self.canvas.camera = saved.camera;
+        self.budget_ms = saved.budget_ms;
+        self.demo_size = saved.demo_size;
+        self.seed = saved.seed;
+        self.fit_view = false; // Keep the saved camera.
+    }
+
+    /// Throw away the graph and generate a fresh demo at the current size.
+    fn rebuild_demo(&mut self, ctx: &egui::Context) {
+        let params = self.layout.params.clone();
+        self.layout = Layout::with_params(params);
+        let measure = |text: &str| {
+            let galley = ctx.fonts(|f| {
+                f.layout_no_wrap(
+                    text.to_owned(),
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::WHITE,
+                )
+            });
+            // Padding so the background pill hugs the text with breathing room.
+            Vec2::new(galley.size().x + 8.0, galley.size().y + 4.0)
+        };
+        let demo = demo::generate(&mut self.layout, self.demo_size, self.seed, measure);
+        self.clusters = demo.clusters.into_iter().collect();
+    }
+
+    // A linear run of UI sections; splitting it would only add indirection.
+    #[allow(clippy::too_many_lines)]
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("layout");
+        ui.label("Physics-based live graph layout.");
+        ui.separator();
+
+        ui.label(egui::RichText::new("Demo graph").strong());
+        ui.horizontal(|ui| {
+            for &n in &[200usize, 800, 2000, 5000] {
+                if ui
+                    .selectable_label(self.demo_size == n, format!("{n}"))
+                    .clicked()
+                {
+                    self.demo_size = n;
+                    self.rebuild = true;
+                    self.fit_view = true;
+                }
+            }
+        });
+        if ui.button("🎲 Regenerate (new seed)").clicked() {
+            self.seed = self
+                .seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            self.rebuild = true;
+            self.fit_view = true;
+        }
+        ui.separator();
+
+        ui.label(egui::RichText::new("Frame budget").strong());
+        ui.add(
+            egui::Slider::new(&mut self.budget_ms, 0.5..=16.0)
+                .suffix(" ms")
+                .text("per frame"),
+        )
+        .on_hover_text(
+            "Simulation time per frame. If one full pass over the graph doesn't \
+             fit, the engine updates a rotating subset — every element still \
+             gets updated once per round, so nothing is starved.",
+        );
+        ui.checkbox(&mut self.full_round, "Full round every frame")
+            .on_hover_text("Ignore the budget; best quality, may drop FPS on huge graphs.");
+        ui.separator();
+
+        ui.label(egui::RichText::new("Forces").strong());
+        let p = &mut self.layout.params;
+        let mut changed = false;
+        changed |= ui
+            .add(egui::Slider::new(&mut p.repulsion, 1.0..=300.0).text("repulsion"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut p.ideal_edge_length, 20.0..=200.0).text("edge length"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut p.spring_stiffness, 0.01..=0.6).text("spring"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut p.gravity, 0.0..=3.0).text("gravity"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut p.theta, 0.3..=1.5).text("accuracy↔speed (θ)"))
+            .changed();
+        if changed {
+            self.layout.reheat();
+        }
+        ui.horizontal(|ui| {
+            if ui.button("🔥 Reheat").clicked() {
+                self.layout.reheat();
+            }
+            if ui.button("🔓 Unlock all").clicked() {
+                let ids: Vec<NodeId> = self.layout.graph.node_ids().collect();
+                for id in ids {
+                    if let Some(node) = self.layout.graph.node_mut(id) {
+                        node.locked = false;
+                    }
+                }
+                self.layout.reheat();
+            }
+            if ui.button("🎯 Fit view").clicked() {
+                self.fit_view = true;
+            }
+        });
+        ui.separator();
+
+        ui.label(egui::RichText::new("Status").strong());
+        egui::Grid::new("status").num_columns(2).show(ui, |ui| {
+            ui.label("nodes / edges");
+            ui.label(format!(
+                "{} / {}",
+                self.layout.graph.node_count(),
+                self.layout.graph.edge_count()
+            ));
+            ui.end_row();
+            ui.label("fps");
+            ui.label(format!("{:.0}", self.frames.fps()));
+            ui.end_row();
+            ui.label("alpha");
+            ui.label(if self.last_stats.settled {
+                "settled 💤".to_owned()
+            } else {
+                format!("{:.3}", self.last_stats.alpha)
+            });
+            ui.end_row();
+            ui.label("updated / frame");
+            ui.label(format!("{}", self.last_stats.updated));
+            ui.end_row();
+            ui.label("rounds");
+            ui.label(format!("{}", self.last_stats.rounds));
+            ui.end_row();
+        });
+        ui.separator();
+
+        ui.label(egui::RichText::new("How to drive it").strong());
+        ui.label("• drag a node to move it");
+        ui.label("• double-click a node to lock / unlock it");
+        ui.label("• drag the background to pan");
+        ui.label("• scroll or pinch to zoom");
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.persisted());
+    }
+
+    /// Autosave frequently: `bin/main`'s hot-reload restart SIGTERMs the window
+    /// without a clean shutdown, so a long interval would drop recent edits.
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frames.tick();
+
+        if self.rebuild {
+            self.rebuild = false;
+            self.rebuild_demo(ctx);
+        }
+
+        // Advance the physics within this frame's budget, then draw the world
+        // as it is now.
+        let budget = if self.full_round {
+            Budget::FullRound
+        } else {
+            Budget::Time(Duration::from_secs_f32(self.budget_ms / 1000.0))
+        };
+        self.last_stats = self.layout.step(budget);
+
+        egui::SidePanel::left("controls")
+            .resizable(false)
+            .exact_width(240.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(ctx.style().visuals.extreme_bg_color))
+            .show(ctx, |ui| {
+                if self.fit_view {
+                    if let Some((min, max)) = self.layout.bounding_box() {
+                        self.canvas.camera.fit(ui.max_rect(), min, max);
+                    }
+                    self.fit_view = false;
+                }
+                view::show(ui, &mut self.layout, &mut self.canvas, &self.clusters);
+            });
+
+        // Keep animating while the simulation is warm; go idle when settled
+        // (input events wake us up again for free).
+        if !self.last_stats.settled {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Rolling FPS over the last second of frames.
+#[derive(Default)]
+struct FrameClock {
+    times: Vec<Instant>,
+}
+
+impl FrameClock {
+    fn tick(&mut self) {
+        let now = Instant::now();
+        self.times.push(now);
+        self.times
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(1));
+    }
+
+    fn fps(&self) -> f32 {
+        self.times.len() as f32
+    }
+}

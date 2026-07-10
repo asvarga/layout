@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-  "template-core",
-  "template-gui",
+  "layout-core",
+  "layout-gui",
 ]
 
 [workspace.package]
@@ -12,13 +12,15 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal crates. The GUI depends on the core library; keep the edges pointing
 # one way (gui -> core) so the core stays reusable and frontend-free.
-template-core = { version = "0.1.0", path = "template-core" }
+layout-core = { version = "0.1.0", path = "layout-core" }
 
 # The egui/eframe immediate-mode GUI toolkit for the desktop frontend.
 eframe = "0.29"
 # Derive-based (de)serialization; used to persist the GUI's state through
 # eframe's storage layer. Features are selected per-crate.
 serde = "1.0"
+# Small, fast PRNG for the demo-graph generator (no OS entropy needed).
+fastrand = "2"
 
 [workspace.lints.clippy]
 pedantic = "warn"
@@ -26,3 +28,10 @@ pedantic = "warn"
 # Trim or extend it to taste.
 missing_errors_doc = { level = "allow", priority = 1 }
 missing_panics_doc = { level = "allow", priority = 1 }
+
+# The layout engine is numerics-heavy: f32 <-> usize casts are pervasive and
+# deliberate, and the pedantic casting lints would bury the code in `#[allow]`s
+# without making it safer.
+cast_precision_loss = { level = "allow", priority = 1 }
+cast_possible_truncation = { level = "allow", priority = 1 }
+cast_sign_loss = { level = "allow", priority = 1 }

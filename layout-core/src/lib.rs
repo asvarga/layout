@@ -1,0 +1,54 @@
+//! # layout-core
+//!
+//! A physics-based, live layout engine. Frontend-free: it knows nothing about
+//! pixels, windows, or any GUI toolkit — it simulates geometry in world units
+//! and any renderer (egui today, wasm/canvas tomorrow) draws the result.
+//!
+//! ## What it does
+//!
+//! - **Force-directed graph layout** in the `ForceAtlas2` / d3-force lineage:
+//!   degree-weighted Barnes–Hut repulsion (O(n·log n), scales to thousands of
+//!   nodes), springs along edges, centering gravity, disc overlap resolution,
+//!   and alpha-annealed integration that settles to stillness and sleeps.
+//! - **Budgeted stepping**: give [`Layout::step`] a per-frame time or element
+//!   budget and it advances a persistent cursor through the element list —
+//!   frame rate stays constant on huge graphs while every element still gets
+//!   updated exactly once per round (no element is ever starved).
+//! - **Curved edge routing**: every edge carries a simulated waypoint that
+//!   springs to the midpoint but is repelled by non-endpoint nodes, so edges
+//!   bend around obstacles instead of passing under them. Parallel edges fan
+//!   out into lanes.
+//! - **Label placement**: labels are rectangles tethered to their owner and
+//!   repelled by nodes, other labels, and edge midpoints — they slide out of
+//!   each other's way, live.
+//! - **Locking**: set [`Node::locked`] and the engine will never move that
+//!   node (it still repels its neighbors, and its label stays live).
+//!
+//! ## Quick start
+//!
+//! ```
+//! use layout_core::{Budget, Layout, Node, Vec2};
+//!
+//! let mut layout = Layout::new();
+//! let a = layout.graph.add_node(Node::new(Vec2::new(0.0, 0.0)));
+//! let b = layout.graph.add_node(Node::new(Vec2::new(1.0, 0.0)));
+//! layout.graph.add_edge(a, b);
+//!
+//! // Per frame: spend at most 4 ms, then draw wherever things are now.
+//! let stats = layout.step(Budget::Time(std::time::Duration::from_millis(4)));
+//! assert!(stats.updated > 0);
+//! let spread = layout.graph.node(a).unwrap().pos.distance(layout.graph.node(b).unwrap().pos);
+//! assert!(spread > 1.0, "the pair spreads toward the ideal edge length");
+//! ```
+//!
+//! See `docs/wiki/` in the repository for the design rationale and the
+//! research the algorithms are based on.
+
+pub mod graph;
+pub mod layout;
+pub mod math;
+pub mod quadtree;
+
+pub use graph::{Edge, EdgeId, Graph, Label, Node, NodeId};
+pub use layout::{Budget, Layout, LayoutParams, StepStats};
+pub use math::Vec2;

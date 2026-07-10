@@ -33,17 +33,19 @@ Details:
 
 ## What this is
 
-A template Rust workspace: a reusable core library plus an egui/eframe desktop
-frontend built on it. The crate boundary keeps dependency edges pointing one way
-(`gui → core`), so the core stays reusable and frontend-free — respect this when
-adding code.
+A physics-based, live layout tool (graphs first). A dependency-free core
+engine crate plus an egui/eframe desktop frontend built on it. The crate
+boundary keeps dependency edges pointing one way (`gui → core`), so the core
+stays reusable and frontend-free (a wasm/web frontend is planned) — respect
+this when adding code. Design docs and research references live in
+`docs/wiki/`.
 
 ## Crates
 
-| Crate           | Role                                                                 |
-| --------------- | -------------------------------------------------------------------- |
-| `template-core` | The core library. Reusable, frontend-free logic lives here.          |
-| `template-gui`  | The desktop frontend — an egui/eframe app that drives `template-core`. |
+| Crate         | Role                                                                        |
+| ------------- | ---------------------------------------------------------------------------- |
+| `layout-core` | The engine: forces, Barnes–Hut, budgeted scheduler, edge routing, labels. Keep it dependency-free and frontend-agnostic. |
+| `layout-gui`  | The desktop frontend — an egui/eframe app that drives `layout-core`.        |
 
 ## Commands
 
@@ -53,8 +55,11 @@ cargo fmt --all -- --check              # formatting (CI-enforced)
 cargo clippy --workspace --all-targets  # lints
 main                                     # run the GUI (hot-reloads on change)
 bin/main                                 # …same, by path, from any cwd
-cargo run -p template-gui                # …or run the GUI once, directly
+cargo run -p layout-gui                  # …or run the GUI once, directly
 ```
+
+The 5000-node demo wants a release build (`RELEASE=1 main`). The engine's perf
+smoke test: `cargo test -p layout-core --release -- --ignored --nocapture`.
 
 `bin/main` runs the GUI under `cargo watch`, rebuilding + relaunching on source
 changes. `RELEASE=1` builds optimized; `NO_WATCH=1` runs once without watching.
