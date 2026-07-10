@@ -59,6 +59,7 @@ use crate::quadtree::{Body, ForceSource, QuadTree};
 /// Tunable physics parameters. The defaults are calibrated for node radii
 /// around 8 world units; everything scales with `ideal_edge_length`.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LayoutParams {
     /// Pairwise repulsion strength (`k_r` in `k_r·m_a·m_b/d`).
     pub repulsion: f32,
@@ -248,6 +249,17 @@ impl Layout {
     /// (adding/removing nodes or edges) or big parameter changes.
     pub fn reheat(&mut self) {
         self.alpha = 1.0;
+    }
+
+    /// Put the simulation to sleep immediately (alpha → 0), leaving every
+    /// position untouched. Use it right after loading a persisted graph whose
+    /// nodes are already laid out: without it the fresh engine would start hot
+    /// and re-anneal, scrambling the restored positions. Any interaction —
+    /// a drag, a graph edit, [`Layout::reheat`], or [`Layout::set_interacting`]
+    /// — wakes it back up.
+    pub fn cool(&mut self) {
+        self.alpha = 0.0;
+        self.alpha_target = 0.0;
     }
 
     /// Keep the simulation warm while the user interacts (e.g. drags a

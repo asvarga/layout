@@ -5,6 +5,21 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+# Optional (de)serialization of the graph model. Off by default so the core
+# stays dependency-free; the `serde` feature turns the derives on.
+serde = { workspace = true, optional = true, features = ["derive"] }
+
+[features]
+# Derive `Serialize`/`Deserialize` for the whole graph model (`Vec2`, `Node`,
+# `Edge`, `Label`, `Graph`, and `LayoutParams`), so consumers can persist or
+# transmit a laid-out graph. Round-tripping preserves the generational arena,
+# so `NodeId`/`EdgeId` handles held across a save/load still resolve.
+serde = ["dep:serde"]
+
+[dev-dependencies]
+# A concrete format to exercise the `serde` round-trip in tests. Dev-only, so
+# it never reaches consumers of the crate.
+serde_json = "1"
 
 [lints]
 workspace = true
