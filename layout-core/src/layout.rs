@@ -423,7 +423,10 @@ impl Layout {
             return stats;
         }
 
-        let started = Instant::now();
+        // `Instant::now` aborts at runtime on `wasm32-unknown-unknown`, so only
+        // sample the clock when the budget actually consults it — this is what
+        // makes `FullRound`/`Elements` safe on wasm, as [`Budget`] promises.
+        let started = matches!(budget, Budget::Time(_)).then(Instant::now);
         let slot_budget = match budget {
             Budget::FullRound => total_slots,
             Budget::Elements(n) => n.max(1),
@@ -437,7 +440,7 @@ impl Layout {
             if self.is_settled() {
                 break;
             }
-            if let Budget::Time(limit) = budget {
+            if let (Budget::Time(limit), Some(started)) = (budget, started) {
                 if started.elapsed() >= limit {
                     break;
                 }
